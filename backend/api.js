@@ -427,19 +427,36 @@ function lojaPublica(l) {
   function deletarLojaCascade(shop) {
     if (!shop) return;
     const db = DB._d();
-    db.services = db.services.filter(s => s.barbershop_id !== shop.id);
-    db.professionals = db.professionals.filter(p => p.barbershop_id !== shop.id);
-    db.professional_services = db.professional_services.filter(ps =>
-      !db.services.some(s => s.barbershop_id === shop.id && s.id === ps.service_id));
-    db.working_hours = db.working_hours.filter(w => w.barbershop_id !== shop.id);
-    db.schedule_exceptions = db.schedule_exceptions.filter(x => x.barbershop_id !== shop.id);
-    db.appointments = db.appointments.filter(a => a.barbershop_id !== shop.id);
-    db.gallery_images = db.gallery_images.filter(g => g.barbershop_id !== shop.id);
-    db.subscriptions = db.subscriptions.filter(s => s.barbershop_id !== shop.id);
-    db.reviews = db.reviews.filter(r => r.barbershop_id !== shop.id);
-    db.clients = db.clients.filter(c => c.barbershop_id !== shop.id);
-    db.tickets = db.tickets.filter(t => t.salao_id !== shop.id);
-    db.barbershops = db.barbershops.filter(b => b.id !== shop.id);
+    const id = shop.id;
+    const apptIds = new Set((db.appointments || []).filter(a => a.barbershop_id === id).map(a => a.id));
+    const serviceIds = new Set((db.services || []).filter(s => s.barbershop_id === id).map(s => s.id));
+    const profIds = new Set((db.professionals || []).filter(p => p.barbershop_id === id).map(p => p.id));
+
+    db.appointment_services = (db.appointment_services || []).filter(as =>
+      !apptIds.has(as.appointment_id) && !serviceIds.has(as.service_id));
+    db.appointments = (db.appointments || []).filter(a => a.barbershop_id !== id);
+    db.reviews = (db.reviews || []).filter(r => r.barbershop_id !== id);
+    db.gallery_images = (db.gallery_images || []).filter(g => g.barbershop_id !== id);
+    db.notifications = (db.notifications || []).filter(n => n.barbershop_id !== id);
+    db.tickets = (db.tickets || []).filter(t => t.salao_id !== id && t.barbershop_id !== id);
+    db.payments = (db.payments || []).filter(p => p.barbershop_id !== id);
+    db.subscriptions = (db.subscriptions || []).filter(s => s.barbershop_id !== id);
+    db.schedule_exceptions = (db.schedule_exceptions || []).filter(x => x.barbershop_id !== id);
+    db.working_hours = (db.working_hours || []).filter(w => w.barbershop_id !== id);
+    db.professional_services = (db.professional_services || []).filter(ps =>
+      !profIds.has(ps.professional_id) && !serviceIds.has(ps.service_id));
+    db.professionals = (db.professionals || []).filter(p => p.barbershop_id !== id);
+    db.services = (db.services || []).filter(s => s.barbershop_id !== id);
+    db.clients = (db.clients || []).filter(c => c.barbershop_id !== id);
+    db.blocked_clients = (db.blocked_clients || []).filter(b => b.barbershop_id !== id);
+    db.relatorios_diarios = (db.relatorios_diarios || []).filter(r => r.barbershop_id !== id);
+    db.reports = (db.reports || []).filter(r => r.target_barbershop_id !== id && r.barbershop_id !== id);
+    db.reembolsos = (db.reembolsos || []).filter(r => r.barbershop_id !== id);
+    db.bot_chats = (db.bot_chats || []).filter(c => c.loja_id !== id && c.barbershop_id !== id);
+    db.bot_history = (db.bot_history || []).filter(h => h.barbershop_id !== id);
+    db.bot_config = (db.bot_config || []).filter(c => c.barbershop_id !== id);
+    (db.users || []).forEach(u => { if (u.barbershop_id === id) u.barbershop_id = null; });
+    db.barbershops = (db.barbershops || []).filter(b => b.id !== id);
   }
 
   /* RF-015 — nearby Haversine */
@@ -933,24 +950,8 @@ function lojaPublica(l) {
 
   function saExcluirLoja(shopId) {
     var b = (_db().barbershops || []).find(function(x) { return x.id == shopId; });
-    if (!b) err(404, 'Loja não encontrada.');
-    _db().services = (_db().services || []).filter(function(s) { return s.barbershop_id !== b.id; });
-    _db().professionals = (_db().professionals || []).filter(function(p) { return p.barbershop_id !== b.id; });
-    _db().clients = (_db().clients || []).filter(function(c) { return c.barbershop_id !== b.id; });
-    _db().appointments = (_db().appointments || []).filter(function(a) { return a.barbershop_id !== b.id; });
-    _db().notifications = (_db().notifications || []).filter(function(n) { return n.barbershop_id !== b.id; });
-    _db().subscriptions = (_db().subscriptions || []).filter(function(s) { return s.barbershop_id !== b.id; });
-    _db().payments = (_db().payments || []).filter(function(p) { return p.barbershop_id !== b.id; });
-    _db().reviews = (_db().reviews || []).filter(function(r) { return r.barbershop_id !== b.id; });
-    _db().gallery_images = (_db().gallery_images || []).filter(function(g) { return g.barbershop_id !== b.id; });
-    _db().working_hours = (_db().working_hours || []).filter(function(w) { return w.barbershop_id !== b.id; });
-    _db().schedule_exceptions = (_db().schedule_exceptions || []).filter(function(e) { return e.barbershop_id !== b.id; });
-    _db().appointment_services = (_db().appointment_services || []).filter(function(a) {
-      var ag = (_db().appointments || []).find(function(x) { return x.id === a.appointment_id; });
-      return !ag || ag.barbershop_id !== b.id;
-    });
-    _db().tickets = (_db().tickets || []).filter(function(t) { return t.salaoId !== b.id; });
-    _db().barbershops = _db().barbershops.filter(function(x) { return x.id !== b.id; });
+    if (!b) err(404, 'Loja n\u00e3o encontrada.');
+    deletarLojaCascade(b);
     DB.salvar();
     return { ok: true };
   }
