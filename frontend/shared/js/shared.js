@@ -83,6 +83,21 @@ document.addEventListener('keydown', (e) => {
 
 /* ---------------- TEMA CLARO / ESCURO ---------------- */
 
+/* Cache curto de leituras globais: evita repetir o mesmo RPC em toda
+   página (ex.: minhaAssinatura era chamado pelo banner, pelos gates e
+   pelo shell). Vive só nesta carga de página; ações que mudam estado
+   chamam limparCacheRpc(). */
+const _rpcCache = new Map();
+function rpcCache(nome, ttlMs, fn) {
+  const agora = Date.now();
+  const item = _rpcCache.get(nome);
+  if (item && (agora - item.ts) < ttlMs) return item.valor;
+  const valor = fn();
+  _rpcCache.set(nome, { ts: agora, valor });
+  return valor;
+}
+function limparCacheRpc() { _rpcCache.clear(); }
+
 const CC = {
   temaAtual() {
     return localStorage.getItem('cc_tema') || 'dark';
@@ -97,7 +112,7 @@ const CC = {
   /* Plano EFETIVO da loja (pago/trial vigente ou Free) via RPC */
   plano() {
     try {
-      const sub = API.minhaAssinatura();
+      const sub = rpcCache('minhaAssinatura', 30000, () => API.minhaAssinatura());
       return sub.plano_efetivo || sub.plan || null;
     } catch (e) { return null; }
   },
@@ -430,7 +445,7 @@ function atualizarBadgeNotif() {
   const badge = document.getElementById('bell-badge');
   if (!badge) return;
   try {
-    const n = API.naoLidasCount();
+    const n = rpcCache('naoLidasCount', 30000, () => API.naoLidasCount());
     badge.hidden = !n;
     badge.textContent = n > 99 ? '99+' : String(n);
   } catch (e) { badge.hidden = true; }
@@ -462,7 +477,7 @@ function renderPainelNotificacoes() {
       '<span class="notif-quando">' + esc(DB.fmtDataBR(String(n.created_at).slice(0, 10))) + '</span>';
     item.addEventListener('click', () => {
       try {
-        if (!n.read) { API.marcarNotificacaoLida(n.id); n.read = 1; }
+        if (!n.read) { API.marcarNotificacaoLida(n.id); n.read = 1; limparCacheRpc(); }
       } catch (e) { /* noop */ }
       item.classList.add('lida');
       atualizarBadgeNotif();
@@ -479,6 +494,7 @@ function renderPainelNotificacoes() {
   marcarTodas.addEventListener('click', () => {
     try {
       API.marcarTodasLidas();
+      limparCacheRpc();
       painel.querySelectorAll('.notif-item').forEach(i => i.classList.add('lida'));
       atualizarBadgeNotif();
       showToast('Notificações marcadas como lidas.');
@@ -487,13 +503,25 @@ function renderPainelNotificacoes() {
   painel.appendChild(marcarTodas);
 }
 
+/* O backend já roda o job de lembretes a cada 30 min (server.js). Chamar
+   o RPC em toda página era desperdício; limita a 1x/hora por sessão. */
+function gerarLembretesPendentesUmaVez() {
+  try {
+    const CHAVE = 'cc_lembretes_ts';
+    const ultimo = Number(sessionStorage.getItem(CHAVE) || 0);
+    if (ultimo && (Date.now() - ultimo) < 60 * 60 * 1000) return;
+    sessionStorage.setItem(CHAVE, String(Date.now()));
+  } catch (e) { /* sem sessionStorage: segue */ }
+  try { API.gerarLembretesPendentes(); } catch (e) { /* noop */ }
+}
+
 function montarNotificacoes() {
   const bell = document.getElementById('btn-notificacoes');
   const painel = document.getElementById('painel-notificacoes');
   if (!bell || !painel) return;
 
   /* RF-068: gera lembretes dos agendamentos de amanhã ao abrir o painel */
-  try { API.gerarLembretesPendentes(); } catch (e) { /* noop */ }
+  gerarLembretesPendentesUmaVez();
   atualizarBadgeNotif();
 
   bell.addEventListener('click', () => {
@@ -571,7 +599,7 @@ function montarShellAdmin() {
     if (nomeEl && loja) nomeEl.textContent = loja.name;
     if (planoEl) {
       try {
-        const sub = API.minhaAssinatura();
+        const sub = rpcCache('minhaAssinatura', 30000, () => API.minhaAssinatura());
         const p = sub.plano_efetivo || sub.plan;
         planoEl.textContent = 'Plano ' + (p ? p.name : '—') +
           (sub.on_trial ? ' · trial' : '');

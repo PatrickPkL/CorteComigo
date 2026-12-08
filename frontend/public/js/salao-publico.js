@@ -619,7 +619,15 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
-  setInterval(atualizarSlotsTempoReal, 30000);
+  /* Atualiza os slots a cada 2 min e só com a aba visível: o polling de
+     30 s recalculava disponibilidade (uma das rotas mais caras) mesmo em
+     segundo plano. Ao voltar para a aba, atualiza na hora. */
+  setInterval(() => {
+    if (document.visibilityState === 'visible') atualizarSlotsTempoReal();
+  }, 120000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') atualizarSlotsTempoReal();
+  });
 
   document.querySelectorAll('.btn-agendar').forEach(btn => {
     btn.addEventListener('click', (e) => {

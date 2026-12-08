@@ -13,6 +13,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const { URL } = require('url');
 
 /* Render/Neon não têm rota IPv6 — sem isso o envio de e-mail (Gmail)
@@ -147,14 +148,38 @@ function headersPadrao(extra) {
   return Object.assign(base, extra || {});
 }
 
+/* ---------------- compressão (gzip/brotli) ---------------- */
+
+/* Negocia a codificação com o navegador. Prefere brotli; cai para gzip. */
+function codificacaoAceita(req) {
+  const h = String((req && req.headers && req.headers['accept-encoding']) || '').toLowerCase();
+  if (/(^|[\s,])br([\s,;]|$)/.test(h)) return 'br';
+  if (/(^|[\s,])gzip([\s,;]|$)/.test(h)) return 'gzip';
+  return null;
+}
+
+function comprimirBuffer(buf, codificacao) {
+  if (codificacao === 'br') return zlib.brotliCompressSync(buf);
+  return zlib.gzipSync(buf);
+}
+
 function json(res, status, obj) {
-  const corpo = JSON.stringify(obj);
-  res.writeHead(status, {
+  const corpo = Buffer.from(JSON.stringify(obj), 'utf8');
+  /* Respostas pequenas não compensam o custo de comprimir. */
+  const codificacao = corpo.length >= 1024 ? codificacaoAceita(res.req) : null;
+  const headers = {
     'Content-Type': 'application/json; charset=utf-8',
-    'Content-Length': Buffer.byteLength(corpo),
-    'Cache-Control': 'no-store'
-  });
-  res.end(corpo);
+    'Cache-Control': 'no-store',
+    'Vary': 'Accept-Encoding'
+  };
+  let saida = corpo;
+  if (codificacao) {
+    saida = comprimirBuffer(corpo, codificacao);
+    headers['Content-Encoding'] = codificacao;
+  }
+  headers['Content-Length'] = saida.length;
+  res.writeHead(status, headers);
+  res.end(saida);
 }
 
 // [SEGURANÇA] Helper para mascarar e-mail em logs
@@ -1038,12 +1063,40 @@ function servirEstatico(req, res, url) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       return res.end('404 — não encontrado: ' + caminho);
     }
-    res.writeHead(200, {
-      'Content-Type': MIME[path.extname(arquivo).toLowerCase()] || 'application/octet-stream',
-      'Content-Length': dados.length,
-      'Cache-Control': 'no-store'
-    });
-    res.end(req.method === 'HEAD' ? undefined : dados);
+    const ext = path.extname(arquivo).toLowerCase();
+    const tipo = MIME[ext] || 'application/octet-stream';
+    /* ETag pelo conteúdo: permite 304 (não rebaixa o arquivo) e cache
+       com revalidação — sem risco de servir versão velha após deploy. */
+    const etag = '"' + crypto.createHash('sha1').update(dados).digest('hex').slice(0, 20) + '"';
+    const ehHtml = ext === '.html';
+    /* HTML sempre revalida; assets ficam 5 min no navegador e depois
+       revalidam por ETag (304 barato). Janela curta evita asset velho
+       logo após um deploy. */
+    const cacheControl = ehHtml ? 'no-cache' : 'public, max-age=300, must-revalidate';
+
+    const ifNoneMatch = req.headers['if-none-match'];
+    if (ifNoneMatch && ifNoneMatch === etag) {
+      res.writeHead(304, { 'ETag': etag, 'Cache-Control': cacheControl, 'Vary': 'Accept-Encoding' });
+      return res.end();
+    }
+
+    const headers = {
+      'Content-Type': tipo,
+      'ETag': etag,
+      'Cache-Control': cacheControl,
+      'Vary': 'Accept-Encoding'
+    };
+    /* Compressão só para texto; imagens já vêm comprimidas. */
+    const comprimivel = /^(text\/|application\/(json|javascript|xml))/.test(tipo) || ext === '.svg';
+    const codificacao = comprimivel ? codificacaoAceita(req) : null;
+    let corpo = dados;
+    if (codificacao) {
+      corpo = comprimirBuffer(dados, codificacao);
+      headers['Content-Encoding'] = codificacao;
+    }
+    headers['Content-Length'] = corpo.length;
+    res.writeHead(200, headers);
+    res.end(req.method === 'HEAD' ? undefined : corpo);
   });
 }
 

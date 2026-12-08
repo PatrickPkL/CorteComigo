@@ -356,7 +356,10 @@ function statsDeAgendamentos(shopId) {
     const l = db.barbershops.find(b => b.id == shopId);
     if (!l) err(404, 'Salão não encontrado.');
     l.views = (l.views || 0) + 1;
-    DB.salvar();
+    /* Visualização é leitura de página: NÃO dispara DB.salvar() aqui.
+       Antes, cada visita a um salão agendava um syncAll que percorria as
+       27 coleções e competia com o atendimento das requisições. O contador
+       segue em memória e é persistido no próximo salvamento natural. */
     return { views: l.views };
   }
 
