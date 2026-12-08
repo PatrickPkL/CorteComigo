@@ -182,6 +182,37 @@ function json(res, status, obj) {
   res.end(saida);
 }
 
+/* Resposta JSON de leitura PÚBLICA: cacheável pelo navegador e por CDN.
+   O ETag permite 304 (revalidação barata) e o max-age curto deixa a
+   resposta pronta no navegador sem tocar no Node por alguns segundos. */
+function jsonPublico(req, res, status, obj, maxAgeSec) {
+  const corpo = Buffer.from(JSON.stringify(obj), 'utf8');
+  const etag = '"' + crypto.createHash('sha1').update(corpo).digest('hex').slice(0, 20) + '"';
+  const cacheControl = status >= 400
+    ? 'no-store'
+    : 'public, max-age=' + (maxAgeSec || 30) + ', stale-while-revalidate=60';
+  const ifNoneMatch = req.headers['if-none-match'];
+  if (ifNoneMatch && ifNoneMatch === etag) {
+    res.writeHead(304, { 'ETag': etag, 'Cache-Control': cacheControl, 'Vary': 'Accept-Encoding' });
+    return res.end();
+  }
+  const codificacao = corpo.length >= 1024 ? codificacaoAceita(req) : null;
+  const headers = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'ETag': etag,
+    'Cache-Control': cacheControl,
+    'Vary': 'Accept-Encoding'
+  };
+  let saida = corpo;
+  if (codificacao) {
+    saida = comprimirBuffer(corpo, codificacao);
+    headers['Content-Encoding'] = codificacao;
+  }
+  headers['Content-Length'] = saida.length;
+  res.writeHead(status, headers);
+  res.end(req.method === 'HEAD' ? undefined : saida);
+}
+
 // [SEGURANÇA] Helper para mascarar e-mail em logs
 function mascararEmail(e) {
   const [u, d] = String(e || '').split('@');
@@ -390,6 +421,81 @@ function extrairIdentidade(args) {
     return a0.email || a0.ident || a0.cpf || a0.login || a0.phone || null;
   }
   return null;
+}
+
+/* Leituras públicas via GET: permitem cache no navegador/CDN e não
+   dependem do POST /api/rpc. Só expõe funções que já são públicas no RPC. */
+function handlePublicGet(req, res, url) {
+  /* mesmo rate-limit por IP do RPC */
+  const ip = ipDoRequest(req);
+  const now = Date.now();
+  const rec = _rateMap.get(ip);
+  if (rec && now < rec.reset) {
+    rec.count++;
+    if (rec.count > RATE_MAX) {
+      const retryAfter = Math.ceil((rec.reset - now) / 1000);
+      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(retryAfter) });
+      return res.end(JSON.stringify({ ok: false, error: 'Muitas requisições. Aguarde ' + retryAfter + 's.' }));
+    }
+  } else {
+    _rateMap.set(ip, { count: 1, reset: now + RATE_WINDOW_MS });
+  }
+
+  const p = url.pathname;
+  const q = url.searchParams;
+  let data;
+  let maxAge = 30;
+  try {
+    if (p === '/api/public/catalogo') {
+      data = API.listarLojasPublicas({
+        q: q.get('q') || undefined,
+        limit: q.get('limit') || undefined,
+        page: q.get('page') || undefined
+      });
+    } else if (p === '/api/public/busca') {
+      data = API.buscar({
+        type: q.get('type') || undefined,
+        q: q.get('q') || undefined,
+        city: q.get('city') || undefined,
+        uf: q.get('uf') || undefined,
+        min_rating: q.get('min_rating') || undefined,
+        sort: q.get('sort') || undefined,
+        limit: q.get('limit') || undefined,
+        page: q.get('page') || undefined
+      });
+    } else if (p === '/api/public/salao') {
+      const id = q.get('id');
+      if (!id) return jsonPublico(req, res, 400, { ok: false, error: 'Informe o salão.' });
+      data = API.paginaPublica(id);
+    } else if (p === '/api/public/servicos') {
+      data = API.servicosPublicos();
+      maxAge = 60;
+    } else if (p === '/api/public/sugestoes') {
+      data = API.sugestoes(q.get('q') || '');
+      maxAge = 60;
+    } else if (p === '/api/public/proximas') {
+      data = API.lojasProximas({
+        lat: q.get('lat'),
+        lng: q.get('lng'),
+        raio: q.get('raio')
+      });
+      maxAge = 60;
+    } else {
+      return jsonPublico(req, res, 404, { ok: false, error: 'Recurso não encontrado.' });
+    }
+
+    /* funções públicas são síncronas hoje; o suporte a Promise evita
+       quebrar se alguma virar assíncrona depois */
+    if (data && typeof data.then === 'function') {
+      return void data.then(
+        v => jsonPublico(req, res, 200, { ok: true, data: v === undefined ? null : v }, maxAge),
+        e => jsonPublico(req, res, (e && e.status) || 500, { ok: false, error: (e && e.error) || 'Erro ao carregar.' })
+      );
+    }
+    return jsonPublico(req, res, 200, { ok: true, data: data === undefined ? null : data }, maxAge);
+  } catch (e) {
+    return jsonPublico(req, res, (e && e.status) || 500, { ok: false, error: (e && e.error) || 'Erro ao carregar.' });
+  }
 }
 
 function handleRpc(req, res) {
@@ -1151,6 +1257,9 @@ const server = http.createServer((req, res) => {
   /* super-admin routes */
   if (pathname.indexOf('/api/super-admin/') === 0) {
     return void handleSuperAdmin(req, res, pathname, url);
+  }
+  if (req.method === 'GET' && pathname.indexOf('/api/public/') === 0) {
+    return void handlePublicGet(req, res, url);
   }
   if (req.method === 'POST' && pathname === '/api/rpc') return handleRpc(req, res);
   if (req.method === 'POST' && pathname === '/webhooks/mercadopago') {
