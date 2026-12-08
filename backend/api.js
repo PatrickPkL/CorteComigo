@@ -53,7 +53,48 @@ window.API = (function () {
     return m;
   }
 
+  /* Igual a _idx, mas com a chave normalizada em String. Preserva a
+     comparação frouxa (==) usada nos filtros por id, sem depender do
+     tipo exato (UUID string, número etc.). */
+  function _idxStr(arr, chave) {
+    var m = new Map();
+    if (!arr) return m;
+    for (var i = 0; i < arr.length; i++) {
+      var o = arr[i];
+      if (o == null || o[chave] == null) continue;
+      var k = String(o[chave]);
+      var l = m.get(k);
+      if (!l) { l = []; m.set(k, l); }
+      l.push(o);
+    }
+    return m;
+  }
+
   function _conta(lista) { return lista ? lista.length : 0; }
+
+  /* Contextos de índices montados UMA vez por requisição. Antes, cada item
+     de uma listagem varria as coleções inteiras (N+1): 200 agendamentos
+     faziam 200 buscas em professionals/clients/barbershops e 200 filtros
+     em appointment_services; o catálogo repetia o mesmo para cada loja.
+     Nada é guardado entre chamadas, então não há risco de índice velho. */
+  function _ctxAgendamentos(db) {
+    return {
+      db: db,
+      profPorId: _um(db.professionals, 'id'),
+      cliPorId: _um(db.clients, 'id'),
+      lojaPorId: _um(db.barbershops, 'id'),
+      itensPorAg: _idxStr(db.appointment_services, 'appointment_id')
+    };
+  }
+
+  function _ctxLojas(db) {
+    return {
+      db: db,
+      reviewsPorLoja: _idxStr(db.reviews, 'barbershop_id'),
+      agsPorLoja: _idxStr(db.appointments, 'barbershop_id'),
+      servicosPorLoja: _idxStr(db.services, 'barbershop_id')
+    };
+  }
 
   function err(status, error) { throw { status, error }; }
 
@@ -304,11 +345,13 @@ window.API = (function () {
 
   /* ---------- avaliações agregadas (RF-056) ---------- */
 
-  function ratingDeLoja(shopId) {
+  function ratingDeLoja(shopId, ctx) {
     const db = DB._d();
     const loja = db.barbershops.find(b => b.id == shopId);
     if (!loja) return { media: 0, count: 0 };
-    const avs = db.reviews.filter(r => r.barbershop_id == shopId);
+    const avs = ctx && ctx.reviewsPorLoja
+      ? (ctx.reviewsPorLoja.get(String(shopId)) || [])
+      : db.reviews.filter(r => r.barbershop_id == shopId);
     const soma = avs.reduce((a, r) => a + r.rating, 0);
     const baseCount = loja.ratingCountBase || 0;
     const baseSum = (loja.ratingBase || 0) * baseCount;
@@ -334,13 +377,17 @@ window.API = (function () {
 
     lista.sort((a, b) => a.name.localeCompare(b.name));
     const total = lista.length;
-    const items = lista.slice((page - 1) * limite, page * limite).map(lojaPublica);
+    const ctx = _ctxLojas(db);
+    const items = lista.slice((page - 1) * limite, page * limite)
+      .map(l => lojaPublica(l, ctx));
     return { items, total, page, limit: limite };
   }
 
-function statsDeAgendamentos(shopId) {
+function statsDeAgendamentos(shopId, ctx) {
     const db = DB._d();
-    const todos = (db.appointments || []).filter(a => a.barbershop_id == shopId);
+    const todos = ctx && ctx.agsPorLoja
+      ? (ctx.agsPorLoja.get(String(shopId)) || [])
+      : (db.appointments || []).filter(a => a.barbershop_id == shopId);
     const total = todos.length;
     const dias = new Set();
     todos.forEach(a => dias.add(String(a.starts_at || a.created_at || '').slice(0, 10)));
@@ -363,9 +410,9 @@ function statsDeAgendamentos(shopId) {
     return { views: l.views };
   }
 
-function lojaPublica(l) {
-    const r = ratingDeLoja(l.id);
-    const stats = statsDeAgendamentos(l.id);
+function lojaPublica(l, ctx) {
+    const r = ratingDeLoja(l.id, ctx);
+    const stats = statsDeAgendamentos(l.id, ctx);
     return {
       id: l.id, name: l.name, slug: l.slug, description: l.description || '',
       address: l.address || '', city: l.city || '', uf: l.uf || '',
@@ -385,6 +432,26 @@ function lojaPublica(l) {
     const l = DB._d().barbershops.find(x => x.id == id);
     if (!l) err(404, 'Salão não encontrado.');
     return lojaPublica(l);
+  }
+
+  /* Pacote da página pública do salão: loja + horários + galeria +
+     profissionais + serviços + avaliações em UMA ida ao servidor.
+     Antes o navegador disparava 6–7 XHRs SÍNCRONOS em sequência; cada
+     um bloqueava a renderização até a resposta chegar. Os formatos são
+     exatamente os das funções individuais, então o front não muda. */
+  function paginaPublica(shopId) {
+    const db = DB._d();
+    const l = db.barbershops.find(x => x.id == shopId);
+    if (!l) err(404, 'Salão não encontrado.');
+    const ctx = _ctxLojas(db);
+    return {
+      loja: lojaPublica(l, ctx),
+      horarios: horariosDaLoja(shopId),
+      galeria: galeriaDaLoja(shopId),
+      profissionais: profissionaisDaLoja(shopId, true),
+      servicos: servicosDaLoja(shopId, true),
+      reviews: reviewsDaLoja(shopId)
+    };
   }
 
   function minhaLoja() {
@@ -477,14 +544,16 @@ function lojaPublica(l) {
     if (isNaN(origem.lat) || isNaN(origem.lng)) err(400, 'Informe latitude e longitude.');
     var raio = Number(dados.raio) || 20;
     var filtros = { servico: dados.servico, cidade: dados.cidade, precoMax: dados.precoMax };
-    var resultado = DB._d().barbershops
+    var db = DB._d();
+    var ctx = _ctxLojas(db);
+    var resultado = db.barbershops
       .filter(function(l) { return l.lat != null && l.lng != null; })
-      .map(function(l) { return { loja: lojaPublica(l), dist: haversine(origem, l) }; })
+      .map(function(l) { return { loja: lojaPublica(l, ctx), dist: haversine(origem, l) }; })
       .filter(function(x) { return x.dist <= raio; });
     if (filtros.servico) {
       var sn = filtros.servico.toLowerCase();
       resultado = resultado.filter(function(x) {
-        var svcs = DB._d().services.filter(function(s) { return s.barbershop_id === x.loja.id && s.active; });
+        var svcs = (ctx.servicosPorLoja.get(String(x.loja.id)) || []).filter(function(s) { return s.active; });
         return svcs.some(function(s) { return s.name.toLowerCase().indexOf(sn) !== -1; });
       });
     }
@@ -496,7 +565,7 @@ function lojaPublica(l) {
       var pm = Number(filtros.precoMax);
       if (isFinite(pm)) {
         resultado = resultado.filter(function(x) {
-          var svcs = DB._d().services.filter(function(s) { return s.barbershop_id === x.loja.id && s.active; });
+          var svcs = (ctx.servicosPorLoja.get(String(x.loja.id)) || []).filter(function(s) { return s.active; });
           return svcs.length === 0 || svcs.every(function(s) { return Number(s.price) <= pm; });
         });
       }
@@ -2255,20 +2324,31 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
 
   const STATUS_VALIDOS = ['pendente', 'confirmado', 'concluido', 'nao_compareceu', 'cancelado'];
 
-  function itensDoAgendamento(agId) {
-    return DB._d().appointment_services
-      .filter(i => i.appointment_id == agId)
-      .map(i => ({
-        service_id: i.service_id, name: i.name_snapshot,
-        price: i.price_snapshot, duration_min: i.duration_snapshot
-      }));
+  function itensDoAgendamento(agId, ctx) {
+    const lista = ctx && ctx.itensPorAg
+      ? (ctx.itensPorAg.get(String(agId)) || [])
+      : DB._d().appointment_services.filter(i => i.appointment_id == agId);
+    return lista.map(i => ({
+      service_id: i.service_id, name: i.name_snapshot,
+      price: i.price_snapshot, duration_min: i.duration_snapshot
+    }));
   }
 
-  function agendamentoPublico(a) {
-    const db = DB._d();
-    const prof = a.professional_id ? db.professionals.find(p => p.id === a.professional_id) : null;
-    const cliente = a.client_id ? db.clients.find(c => c.id === a.client_id) : null;
-    const loja = db.barbershops.find(b => b.id === a.barbershop_id);
+  function agendamentoPublico(a, ctx) {
+    const db = (ctx && ctx.db) || DB._d();
+    const prof = a.professional_id
+      ? (ctx && ctx.profPorId
+        ? ctx.profPorId.get(a.professional_id)
+        : db.professionals.find(p => p.id === a.professional_id))
+      : null;
+    const cliente = a.client_id
+      ? (ctx && ctx.cliPorId
+        ? ctx.cliPorId.get(a.client_id)
+        : db.clients.find(c => c.id === a.client_id))
+      : null;
+    const loja = ctx && ctx.lojaPorId
+      ? ctx.lojaPorId.get(a.barbershop_id)
+      : db.barbershops.find(b => b.id === a.barbershop_id);
     return {
       id: a.id,
       barbershop_id: a.barbershop_id,
@@ -2289,7 +2369,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       cancellation_reason: a.cancellation_reason || null,
       notes: a.notes || null,
       created_at: a.created_at,
-      services: itensDoAgendamento(a.id),
+      services: itensDoAgendamento(a.id, ctx),
       client_metrics: cliente
         ? { total_visits: cliente.total_visits, total_spent: cliente.total_spent }
         : null
@@ -2603,7 +2683,9 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const limite = clampInt(filtros.limit, 1, 200, 200);
     const page = clampInt(filtros.page, 1, 99999, 1);
     const total = escopo.length;
-    const items = escopo.slice((page - 1) * limite, page * limite).map(agendamentoPublico);
+    const ctx = _ctxAgendamentos(db);
+    const items = escopo.slice((page - 1) * limite, page * limite)
+      .map(a => agendamentoPublico(a, ctx));
     return { items, total, page, limit: limite };
   }
 
@@ -2886,6 +2968,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
   function dashboardStats(periodo) {
     const { shop } = exigirDono();
     const db = DB._d();
+    const ctx = _ctxAgendamentos(db);
     const { inicio, fim } = janelaPeriodo(periodo);
 
     const noPeriodo = db.appointments.filter(a =>
@@ -2908,7 +2991,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
 
     /* top serviços (por aparições em concluídos) */
     const contagemSvc = {};
-    concluidos.forEach(a => itensDoAgendamento(a.id).forEach(i => {
+    concluidos.forEach(a => itensDoAgendamento(a.id, ctx).forEach(i => {
       if (!contagemSvc[i.name]) contagemSvc[i.name] = { name: i.name, count: 0, revenue: 0 };
       contagemSvc[i.name].count++;
       contagemSvc[i.name].revenue += i.price;
@@ -2920,7 +3003,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const contagemProf = {};
     concluidos.forEach(a => {
       if (a.professional_id == null) return;
-      const p = db.professionals.find(x => x.id === a.professional_id);
+      const p = ctx.profPorId.get(a.professional_id);
       const key = a.professional_id;
       if (!contagemProf[key]) contagemProf[key] = { name: p ? p.name : '—', count: 0, revenue: 0 };
       contagemProf[key].count++;
@@ -2973,6 +3056,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const { shop } = exigirDono();
     exigirFuncionalidade(shop.id, 'exportar_csv', 'Exportar CSV');
     const db = DB._d();
+    const ctx = _ctxAgendamentos(db);
     const statusSet = Array.isArray(statuses) && statuses.length
       ? new Set(statuses) : null;
     let linhas = db.appointments
@@ -2990,8 +3074,8 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const cab = ['ID', 'Cliente', 'Telefone', 'Email', 'Data Início', 'Data Fim',
       'Status', 'Valor Total', 'Profissional', 'Serviços', 'Observações'];
     const corpo = linhas.map(a => {
-      const prof = a.professional_id ? db.professionals.find(p => p.id === a.professional_id) : null;
-      const svcs = itensDoAgendamento(a.id).map(i => i.name).join('; ');
+      const prof = a.professional_id ? ctx.profPorId.get(a.professional_id) : null;
+      const svcs = itensDoAgendamento(a.id, ctx).map(i => i.name).join('; ');
       return [
         a.id, a.client_name, a.client_phone, a.client_email,
         a.starts_at, a.ends_at, a.status,
@@ -3150,13 +3234,14 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
   /* Detalhamento por atendimento: o cliente que fez aquele corte (Salão Pro) */
   function atendimentosDetalhados(shopId, inicio, fim, limite) {
     const db = DB._d();
+    const ctx = _ctxAgendamentos(db);
     return noPeriodo(shopId, inicio, fim)
       .slice()
       .sort((a, b) => b.starts_at.localeCompare(a.starts_at))
       .slice(0, limite || 200)
       .map(a => {
-        const prof = a.professional_id ? db.professionals.find(p => p.id === a.professional_id) : null;
-        const itens = itensDoAgendamento(a.id);
+        const prof = a.professional_id ? ctx.profPorId.get(a.professional_id) : null;
+        const itens = itensDoAgendamento(a.id, ctx);
         return {
           id: a.id,
           data: a.starts_at.slice(0, 10),
@@ -3171,7 +3256,8 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
 
   function servicoMaisRealizado(shopId, inicio, fim) {
     const contagem = {};
-    noPeriodo(shopId, inicio, fim).forEach(a => itensDoAgendamento(a.id).forEach(i => {
+    const ctx = _ctxAgendamentos(DB._d());
+    noPeriodo(shopId, inicio, fim).forEach(a => itensDoAgendamento(a.id, ctx).forEach(i => {
       if (!contagem[i.name]) contagem[i.name] = { nome: i.name, count: 0, receita: 0 };
       contagem[i.name].count++;
       contagem[i.name].receita += Number(i.price || 0);
@@ -3182,11 +3268,12 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
 
   function profissionalMaisRentavel(shopId, inicio, fim) {
     const db = DB._d();
+    const ctx = _ctxAgendamentos(db);
     const contagem = {};
     noPeriodo(shopId, inicio, fim).forEach(a => {
       if (a.professional_id == null) return;
       if (!contagem[a.professional_id]) {
-        const p = db.professionals.find(x => x.id === a.professional_id);
+        const p = ctx.profPorId.get(a.professional_id);
         contagem[a.professional_id] = {
           id: a.professional_id, nome: p ? p.name : '—', receita: 0, atendimentos: 0
         };
@@ -3386,6 +3473,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
   function buscar(params) {
     params = params || {};
     const db = DB._d();
+    const ctx = _ctxLojas(db);
     const tipo = params.type || 'all';
     const q = String(params.q || '').toLowerCase().trim();
     const cidade = params.city ? String(params.city).toLowerCase() : '';
@@ -3398,12 +3486,12 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     function passaFiltros(l) {
       if (cidade && (l.city || '').toLowerCase() !== cidade) return false;
       if (uf && (l.uf || '').toUpperCase() !== uf) return false;
-      if (minRating && ratingDeLoja(l.id).media < minRating) return false;
+      if (minRating && ratingDeLoja(l.id, ctx).media < minRating) return false;
       return true;
     }
 
     function enriquecer(l) {
-      const pub = lojaPublica(l);
+      const pub = lojaPublica(l, ctx);
       pub.type = 'shop';
       return pub;
     }
@@ -3429,7 +3517,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       svcs.forEach(svc => {
         const l = db.barbershops.find(b => b.id === svc.barbershop_id);
         if (!l || !passaFiltros(l)) return;
-        const pub = lojaPublica(l);
+        const pub = lojaPublica(l, ctx);
         pub.type = 'service';
         pub.matched_service = { id: svc.id, name: svc.name, price: svc.price };
         resultados.push(pub);
@@ -3442,7 +3530,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       pros.forEach(p => {
         const l = db.barbershops.find(b => b.id === p.barbershop_id);
         if (!l || !passaFiltros(l)) return;
-        const pub = lojaPublica(l);
+        const pub = lojaPublica(l, ctx);
         pub.type = 'professional';
         pub.matched_professional = { id: p.id, name: p.name, bio: p.bio };
         resultados.push(pub);
@@ -5030,7 +5118,7 @@ function enviarSolicitacaoLGPD(dados) {
     err,
 
     // lojas
-    listarLojasPublicas, getLoja, minhaLoja, atualizarLoja, excluirLoja,
+    listarLojasPublicas, getLoja, paginaPublica, minhaLoja, atualizarLoja, excluirLoja,
     lojasProximas, ratingDeLoja, lojaPublica, registrarVisualizacao,
 
     // serviços

@@ -9,13 +9,45 @@ document.addEventListener('DOMContentLoaded', () => {
   const params = new URLSearchParams(window.location.search);
   const lojaId = params.get('id') || '';
 
-  let loja;
-  try { loja = API.getLoja(lojaId); }
-  catch (e) { window.location.href = '/catalogo'; return; }
+  /* Pacote único: evita 6–7 XHRs síncronos em sequência na abertura.
+     Se o servidor ainda não tiver paginaPublica, cai no modo antigo. */
+  let loja = null;
+  let pacoteOk = false;
+  let horariosTodas = [];
+  let fotos = [];
+  let profissionais = [];
+  let servicos = [];
+  let reviewsGerais = [];
+  try {
+    const pacote = API.paginaPublica(lojaId);
+    if (pacote && pacote.loja) {
+      loja = pacote.loja;
+      horariosTodas = pacote.horarios || [];
+      fotos = pacote.galeria || [];
+      profissionais = pacote.profissionais || [];
+      servicos = pacote.servicos || [];
+      reviewsGerais = pacote.reviews || [];
+      pacoteOk = true;
+    }
+  } catch (e) { /* versão antiga do servidor: modo individual abaixo */ }
+  if (!loja) {
+    try { loja = API.getLoja(lojaId); }
+    catch (e) { window.location.href = '/catalogo'; return; }
+  }
 
   /* contagem de visualização do perfil (exibida discretamente nos
-     cards do catálogo) — best-effort, nunca quebra a página */
-  try { API.registrarVisualizacao(lojaId); } catch (e) { /* noop */ }
+     cards do catálogo) — best-effort e ASSÍNCRONO: não pode bloquear a
+     renderização como o XHR síncrono fazia. */
+  try {
+    const tk = localStorage.getItem('token');
+    fetch('/api/rpc', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' },
+        tk ? { 'x-cc-token': tk } : {}),
+      body: JSON.stringify({ method: 'registrarVisualizacao', args: [lojaId] }),
+      keepalive: true
+    }).catch(() => {});
+  } catch (e) { /* noop */ }
 
   const DIAS = ['Dom', 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb'];
   const MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
@@ -38,8 +70,13 @@ document.addEventListener('DOMContentLoaded', () => {
   /* ---------- funcionamento a partir de working_hours (RF-028) ---------- */
   const funcEl = document.getElementById('salao-funcionamento');
   if (funcEl) {
-    let linhas = [];
-    try { linhas = API.horariosDaLoja(loja.id, true); } catch (e) { /* noop */ }
+    /* No pacote único já vêm TODOS os horários; a vitrine usa só os da
+       loja (professional_id nulo). Evita uma segunda chamada síncrona. */
+    const linhas = pacoteOk
+      ? horariosTodas.filter(w => w.professional_id == null)
+      : (function () {
+          try { return API.horariosDaLoja(loja.id, true); } catch (e) { return []; }
+        })();
     const abertos = linhas.filter(l => l.is_open);
     funcEl.innerHTML = abertos.length
       ? agruparHorarios(abertos)
@@ -58,8 +95,9 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /* ---------- galeria ---------- */
-  let fotos = [];
-  try { fotos = API.galeriaDaLoja(loja.id); } catch (e) { /* noop */ }
+  if (!pacoteOk) {
+    try { fotos = API.galeriaDaLoja(loja.id); } catch (e) { /* noop */ }
+  }
   const track = document.getElementById('gallery-track');
   if (track) {
     /* sem fotos na galeria, mostra a capa/logo escolhida pelo salão;
@@ -106,10 +144,11 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /* ---------- profissionais ---------- */
-  let profissionais = [];
-  try { profissionais = API.profissionaisDaLoja(loja.id, true); } catch (e) { /* noop */ }
-  let horasProf = [];
-  try { horasProf = API.horariosDaLoja(loja.id); } catch (e) { /* noop */ }
+  if (!pacoteOk) {
+    try { profissionais = API.profissionaisDaLoja(loja.id, true); } catch (e) { /* noop */ }
+    try { horariosTodas = API.horariosDaLoja(loja.id); } catch (e) { /* noop */ }
+  }
+  const horasProf = horariosTodas;
 
   const listaProfs = document.getElementById('lista-profissionais-publica');
   if (listaProfs) {
@@ -138,8 +177,9 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /* ---------- serviços ---------- */
-  let servicos = [];
-  try { servicos = API.servicosDaLoja(loja.id, true); } catch (e) { /* noop */ }
+  if (!pacoteOk) {
+    try { servicos = API.servicosDaLoja(loja.id, true); } catch (e) { /* noop */ }
+  }
 
   const listaSvc = document.getElementById('lista-servicos-publica');
   if (listaSvc) {
@@ -169,8 +209,6 @@ document.addEventListener('DOMContentLoaded', () => {
   const reviewsCount = document.getElementById('reviews-count');
   const toggle = document.getElementById('reviews-toggle');
   const panels = document.getElementById('reviews-panel');
-
-  let reviewsGerais = [];
 
   function estrelasCheias(nota) {
     const n = Math.max(0, Math.min(5, Math.round(Number(nota) || 0)));
@@ -291,7 +329,10 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  carregarReviews();
+  /* Com o pacote único as avaliações já vieram; só atualiza o resumo.
+     Sem ele, mantém o carregamento antigo (uma chamada síncrona). */
+  if (pacoteOk) atualizarResumo();
+  else carregarReviews();
   if (toggle && !toggle.dataset.ccOn) {
     toggle.dataset.ccOn = '1';
     toggle.addEventListener('click', () => {
