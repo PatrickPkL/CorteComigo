@@ -96,6 +96,30 @@ window.API = (function () {
     };
   }
 
+  /* Cache em memória das leituras PÚBLICAS (catálogo, salão, busca,
+     disponibilidade). A chave inclui DB.rev(), que sobe em todo salvar():
+     qualquer escrita limpa o cache na hora — sem TTL longo e sem risco de
+     dado velho. Nada específico de usuário/sessão entra aqui. */
+  const _cacheLeitura = new Map();
+  let _cacheLeituraRev = -1;
+  function _comCache(nome, ttlMs, fn) {
+    return function () {
+      const rev = DB.rev();
+      if (rev !== _cacheLeituraRev) {
+        _cacheLeitura.clear();
+        _cacheLeituraRev = rev;
+      }
+      const chave = nome + '|' + JSON.stringify(Array.prototype.slice.call(arguments));
+      const agora = Date.now();
+      const item = _cacheLeitura.get(chave);
+      if (item && (agora - item.ts) < ttlMs) return item.valor;
+      const valor = fn.apply(this, arguments);
+      if (_cacheLeitura.size > 800) _cacheLeitura.clear();
+      _cacheLeitura.set(chave, { ts: agora, valor });
+      return valor;
+    };
+  }
+
   function err(status, error) { throw { status, error }; }
 
   function agoraISO() { return new Date().toISOString(); }
@@ -3049,6 +3073,22 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     };
   }
 
+  /* Uma ida ao servidor para o painel inicial: estatísticas + próximos
+     agendamentos + profissionais + liberação + código único. Antes eram
+     5–6 XHRs síncronos em sequência na abertura do painel. */
+  function dashboardInicial(periodo) {
+    const { shop } = exigirDono();
+    const hoje = DB.hojeISO();
+    return {
+      stats: dashboardStats(periodo || 'today'),
+      agsHoje: listarAgendamentos({ de: hoje, ordem: 'asc', limit: 10 }).items,
+      profs: profissionaisDaLoja(shop.id, true),
+      acessoLiberado: typeof window.API.acessoLiberado === 'function'
+        ? !!window.API.acessoLiberado(shop.id) : true,
+      codigoEmpresa: meuCodigoEmpresa()
+    };
+  }
+
   function revenue(v) { return v * 100 / 100; }
 
   /** RF-049 — CSV com BOM UTF-8 e escaping de aspas. */
@@ -5112,6 +5152,24 @@ function enviarSolicitacaoLGPD(dados) {
   window.__CC_INTERNAL.gerarLembretesAmanha = gerarLembretesAmanha;
   window.__CC_INTERNAL.notificar = notificar;
 
+  /* Aplica o cache curto só nas leituras públicas. O resultado é idêntico;
+     a diferença é que requisições repetidas (catálogo, salão, busca) não
+     recalculam as varreduras. Qualquer escrita limpa o cache via DB.rev(). */
+  listarLojasPublicas = _comCache('listarLojasPublicas', 60000, listarLojasPublicas);
+  getLoja = _comCache('getLoja', 60000, getLoja);
+  paginaPublica = _comCache('paginaPublica', 60000, paginaPublica);
+  buscar = _comCache('buscar', 60000, buscar);
+  lojasProximas = _comCache('lojasProximas', 60000, lojasProximas);
+  sugestoes = _comCache('sugestoes', 60000, sugestoes);
+  servicosPublicos = _comCache('servicosPublicos', 60000, servicosPublicos);
+  profissionaisDaLoja = _comCache('profissionaisDaLoja', 60000, profissionaisDaLoja);
+  servicosDaLoja = _comCache('servicosDaLoja', 60000, servicosDaLoja);
+  horariosDaLoja = _comCache('horariosDaLoja', 60000, horariosDaLoja);
+  galeriaDaLoja = _comCache('galeriaDaLoja', 60000, galeriaDaLoja);
+  reviewsDaLoja = _comCache('reviewsDaLoja', 60000, reviewsDaLoja);
+  /* disponibilidade muda com o relógio e com novos agendamentos: TTL curto. */
+  disponibilidade = _comCache('disponibilidade', 15000, disponibilidade);
+
   /* ================= API pública ================= */
 
   return {
@@ -5162,7 +5220,7 @@ function enviarSolicitacaoLGPD(dados) {
     listarClientes, getCliente, criarCliente, atualizarCliente, agendamentosDoCliente,
 
     // dashboard
-    dashboardStats, exportarCSV, gerarRelatorio, gerarRelatorioDiario,
+    dashboardStats, dashboardInicial, exportarCSV, gerarRelatorio, gerarRelatorioDiario,
 
     // busca
     buscar, sugestoes,

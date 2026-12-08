@@ -34,6 +34,7 @@ window.DB = (function () {
   var _queue = Promise.resolve();
   var _syncPendente = false;  // agrupa vários salvar() num único syncAll
   var _versoes = {};          // versão por coleção (invalida índices de memória)
+  var _rev = 0;               // revisão global: sobe a cada salvar() (invalida caches)
 
   /* ---------------- helpers de data (hora local, mata DT-11) ---------------- */
 
@@ -101,6 +102,7 @@ window.DB = (function () {
 
   function salvar() {
     if (!_loaded) return;
+    _rev++;
     _scheduleSync();
   }
 
@@ -361,6 +363,7 @@ window.DB = (function () {
     proximoId: nextId,
     reset,
     versao: colecao => (_versoes[colecao] || 0),
+    rev: () => _rev,
 
     // datas/horas
     hojeISO, addDiasISO, parseISO, diaSemana, agoraMinutos,

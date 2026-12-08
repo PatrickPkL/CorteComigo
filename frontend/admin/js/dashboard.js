@@ -13,6 +13,11 @@ document.addEventListener('DOMContentLoaded', () => {
     return;
   }
 
+  /* Painel em UMA chamada (antes eram 5–6 XHRs síncronos em sequência).
+     Se o servidor ainda não tiver dashboardInicial, cai no modo antigo. */
+  let inicial = null;
+  try { inicial = API.dashboardInicial('today'); } catch (e) { inicial = null; }
+
   /* saudação dinâmica */
   const h1 = document.querySelector('.page-header h1');
   const eyebrow = document.querySelector('.page-header .eyebrow');
@@ -35,8 +40,10 @@ document.addEventListener('DOMContentLoaded', () => {
 
     /* Usar o link de agendamento é ação produtiva: exige assinatura ativa
        (no modo grátis da plataforma, acessoLiberado devolve true). */
-    let liberado = true;
-    try { liberado = !!API.acessoLiberado(loja.id); } catch (e) { liberado = true; }
+    let liberado = inicial ? !!inicial.acessoLiberado : true;
+    if (!inicial) {
+      try { liberado = !!API.acessoLiberado(loja.id); } catch (e) { liberado = true; }
+    }
     const irAssinar = () => {
       sessionStorage.setItem('cc_assinatura_aviso',
         'Assine um plano para usar o link de agendamento e as demais funções.');
@@ -88,9 +95,11 @@ document.addEventListener('DOMContentLoaded', () => {
     const input = document.getElementById('codigo-unico');
     if (!input) return;
 
-    let dados = null;
-    try { dados = API.meuCodigoEmpresa(); }
-    catch (e) { showToast(msgErro(e), 'error'); return; }
+    let dados = inicial ? inicial.codigoEmpresa : null;
+    if (!dados) {
+      try { dados = API.meuCodigoEmpresa(); }
+      catch (e) { showToast(msgErro(e), 'error'); return; }
+    }
 
     input.value = dados.codigo_unico || '';
 
@@ -142,11 +151,17 @@ document.addEventListener('DOMContentLoaded', () => {
   /* ---------- estatísticas por período ---------- */
   const selPeriodo = document.getElementById('sel-periodo');
   let statsAtual = null;
+  let statsIniciais = inicial ? inicial.stats : null;
 
   function renderStats() {
     const periodo = selPeriodo ? selPeriodo.value : 'today';
     try {
-      statsAtual = API.dashboardStats(periodo);
+      if (statsIniciais && periodo === 'today') {
+        statsAtual = statsIniciais;
+        statsIniciais = null;
+      } else {
+        statsAtual = API.dashboardStats(periodo);
+      }
     } catch (e) {
       showToast(msgErro(e), 'error');
       return;
@@ -196,9 +211,13 @@ document.getElementById('btn-exportar-csv')?.addEventListener('click', () => {
     if (!tb) return;
     aguardarSkeleton(tb);
     const hoje = DB.hojeISO();
-    try {
-      agsHoje = API.listarAgendamentos({ de: hoje, ordem: 'asc', limit: 10 }).items;
-    } catch (e) { agsHoje = []; }
+    if (inicial) {
+      agsHoje = inicial.agsHoje || [];
+    } else {
+      try {
+        agsHoje = API.listarAgendamentos({ de: hoje, ordem: 'asc', limit: 10 }).items;
+      } catch (e) { agsHoje = []; }
+    }
 
     const prox = agsHoje
       .filter(a => a.status === 'pendente' || a.status === 'confirmado')
@@ -220,8 +239,10 @@ document.getElementById('btn-exportar-csv')?.addEventListener('click', () => {
     const tb = document.getElementById('tb-profs');
     if (!tb) return;
 
-    let profs = [];
-    try { profs = API.profissionaisDaLoja(loja.id, true); } catch (e) { /* noop */ }
+    let profs = inicial ? (inicial.profs || []) : [];
+    if (!inicial) {
+      try { profs = API.profissionaisDaLoja(loja.id, true); } catch (e) { /* noop */ }
+    }
 
     const agoraMin = DB.agoraMinutos();
     const toMin = hhmm => DB.hhmmToMin(hhmm);
@@ -245,6 +266,17 @@ document.getElementById('btn-exportar-csv')?.addEventListener('click', () => {
 
   renderStats();
 
-  try { API.gerarLembretesAmanha(); } catch(e) { /* best-effort */ }
+  /* best-effort em segundo plano: o job do servidor já roda a cada 30 min;
+     aqui não pode bloquear a abertura do painel com mais um XHR síncrono. */
+  try {
+    const tk = localStorage.getItem('token');
+    fetch('/api/rpc', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' },
+        tk ? { 'x-cc-token': tk } : {}),
+      body: JSON.stringify({ method: 'gerarLembretesAmanha', args: [] }),
+      keepalive: true
+    }).catch(() => {});
+  } catch (e) { /* noop */ }
 });
 
