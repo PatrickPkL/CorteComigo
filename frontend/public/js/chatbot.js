@@ -511,6 +511,12 @@
        chegam depois do load, quando o navegador estiver livre. */
     async function iniciarChat() {
       await carregarSaloes();
+      /* Numa abertura fria o catálogo pode ainda não estar no ar: tenta
+         por alguns segundos antes de esconder o botão do chat. */
+      for (let i = 0; i < 6 && !lojaFixada && !saloes.length; i++) {
+        await new Promise(r => setTimeout(r, 1000));
+        await carregarSaloes();
+      }
       if (lojaFixada) {
         try { lojaNome = ((await chatRpc('getLoja', [lojaFixada])) || {}).name || ''; } catch (e) { /* noop */ }
       } else {
