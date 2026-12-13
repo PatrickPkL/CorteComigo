@@ -746,7 +746,47 @@ function handleSuperAdmin(req, res, pathname, url) {
       json(res, 200, { ok: true, data: r });
     }).catch(e => json(res, 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
   }
-
+  
+  /* ---------- links de indicação ---------- */
+  if (rota === 'links' && !idParam && req.method === 'GET') {
+    try { json(res, 200, { ok: true, data: API.saListarLinks() }); }
+    catch (e) { json(res, 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
+    return;
+  }
+  if (rota === 'links' && !idParam && req.method === 'POST') {
+    return readBody().then(dados => {
+      json(res, 201, { ok: true, data: API.saCriarLink(dados) });
+    }).catch(e => json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
+  }
+  if (rota === 'link' && idParam && parts[2] === undefined && req.method === 'PUT') {
+    return readBody().then(dados => {
+      json(res, 200, { ok: true, data: API.saEditarLink(idParam, dados) });
+    }).catch(e => json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
+  }
+  if (rota === 'link' && idParam && parts[2] === 'resultados' && req.method === 'GET') {
+    try { json(res, 200, { ok: true, data: API.saResultadosLink(idParam) }); }
+    catch (e) { json(res, (e && e.status) || 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
+    return;
+  }
+  if (rota === 'comissao' && idParam && req.method === 'PUT') {
+    try {
+      const r = API.saMarcarComissaoPaga(idParam, sessaoSa && sessaoSa.email);
+      json(res, 200, { ok: true, data: r });
+    } catch (e) {
+      json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' });
+    }
+    return;
+  }
+  if (rota === 'link' && idParam && parts[2] === 'comissoes' && parts[3] === 'pagar' && req.method === 'POST') {
+    try {
+      const r = API.saPagarComissoesLink(idParam, sessaoSa && sessaoSa.email);
+      json(res, 200, { ok: true, data: r });
+    } catch (e) {
+      json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' });
+    }
+    return;
+  }
+  
   /* DELETE /api/super-admin/plano/:id — exclui plano (se não estiver em uso) */
   if (rota === 'plano' && idParam && parts[2] === undefined && req.method === 'DELETE') {
     try { const r = API.saExcluirPlano(idParam); json(res, 200, { ok: true, data: r }); }
