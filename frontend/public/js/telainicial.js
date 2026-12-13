@@ -31,6 +31,8 @@ function destinoAssinatura() {
   return '/login';
 }
 
+let _tentativasPlanos = 0;
+
 function renderPlanosHome() {
   const box = document.getElementById('lista-planos-home');
   if (!box) return;
@@ -39,6 +41,14 @@ function renderPlanosHome() {
   try { planos = API.listarPlanos() || []; } catch (e) { planos = []; }
 
   if (!planos.length) {
+    /* Numa abertura fria o servidor ainda pode estar terminando o boot:
+       tenta de novo por alguns segundos antes de assumir que não há
+       planos (assim a home abre na hora e os planos entram sozinhos). */
+    if (_tentativasPlanos < 15) {
+      _tentativasPlanos++;
+      setTimeout(renderPlanosHome, 700);
+      return;
+    }
     box.innerHTML = '<p class="planos-vazio">Em breve você confere aqui os planos do salão. ' +
       'Enquanto isso, entre na sua conta para conhecer o painel.</p>';
     return;

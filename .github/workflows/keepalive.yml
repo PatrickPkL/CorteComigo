@@ -1,0 +1,33 @@
+name: Manter o site acordado
+
+# A Hostinger encerra o processo Node depois de um periodo sem visitas e o
+# proximo acesso paga o boot (a tela "Preparando o Corte Comigo..."). Este
+# ping periodico mantem a aplicacao quente, para o visitante abrir na hora.
+#
+# Dois horarios defasados reduzem a chance de um atraso do agendador do
+# GitHub deixar a aplicacao dormir. Repositorios publicos nao consomem
+# minutos de Actions.
+
+on:
+  schedule:
+    - cron: '*/5 * * * *'
+    - cron: '2-59/5 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: keepalive
+  cancel-in-progress: false
+
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Acordar o app (/health)
+        run: |
+          curl -fsS --max-time 25 --retry 1 \
+            "https://www.cortecomigo.shop/health?keepalive=1" > /dev/null \
+            && echo "app acordado"

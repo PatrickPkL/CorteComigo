@@ -1292,7 +1292,16 @@ const server = http.createServer((req, res) => {
       pathname.indexOf('/api/') === 0 || pathname.indexOf('/webhooks/') === 0;
     const querPagina = req.method === 'GET' &&
       (String(req.headers.accept || '').indexOf('text/html') >= 0 || path.extname(pathname) === '');
-    if (!ehApi && querPagina) return void paginaEspera(res);
+    if (!ehApi && querPagina) {
+      /* A home é 100% estática: mostramos o site de verdade desde o
+         primeiro instante, mesmo com o banco ainda carregando. Os dados
+         (planos, catálogo) se recuperam sozinhos em ~1s, então numa
+         abertura fria o visitante não vê "iniciando…". */
+      if (pathname === '/' || pathname === '/index.html') {
+        return void servirEstatico(req, res, url);
+      }
+      return void paginaEspera(res);
+    }
     if (!ehApi && (req.method === 'GET' || req.method === 'HEAD')) {
       return void servirEstatico(req, res, url);
     }
