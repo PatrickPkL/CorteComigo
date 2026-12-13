@@ -1206,27 +1206,56 @@ function servirEstatico(req, res, url) {
   });
 }
 
+/* ---------------- página de espera do boot ----------------
+   Antes o boot devolvia um texto seco ("recarregue em instantes") e o
+   usuário tinha que apertar F5 na mão. Agora, enquanto o banco carrega,
+   servimos esta página: ela consulta /health e recarrega SOZINHA no
+   instante em que o app fica pronto. Nenhum clique extra. */
+const PAGINA_ESPERA = '<!DOCTYPE html>\n<html lang="pt-BR"><head><meta charset="UTF-8">' +
+  '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+  '<meta http-equiv="refresh" content="5">' +
+  '<title>Corte Comigo — abrindo…</title>' +
+  '<style>' +
+  'html,body{height:100%;margin:0;background:#000;color:#f5f1e8;' +
+  "font-family:system-ui,-apple-system,'Segoe UI',sans-serif}" +
+  '.ccw{height:100%;display:flex;flex-direction:column;align-items:center;' +
+  'justify-content:center;gap:22px}' +
+  '.ccw img{width:min(240px,62vw);height:auto}' +
+  '.ccw .barra{width:min(220px,60vw);height:3px;border-radius:3px;background:#2a2620;overflow:hidden}' +
+  '.ccw .barra i{display:block;height:100%;width:40%;background:#c9a227;animation:ccCorre 1s ease-in-out infinite}' +
+  '.ccw p{margin:0;font-size:14px;opacity:.7;text-align:center}' +
+  '@keyframes ccCorre{0%{transform:translateX(-100%)}100%{transform:translateX(350%)}}' +
+  '@media (prefers-reduced-motion:reduce){.ccw .barra i{animation:none;width:100%}}' +
+  '</style></head><body>' +
+  '<div class="ccw">' +
+  '<img src="/public/assets/cortecomigologo.jpg" alt="Corte Comigo">' +
+  '<div class="barra"><i></i></div>' +
+  '<p id="ccw-status">Preparando o Corte Comigo…</p>' +
+  '</div>' +
+  '<script src="/public/js/boot-espera.js"></script>' +
+  '</body></html>';
+
+function paginaEspera(res) {
+  const corpo = Buffer.from(PAGINA_ESPERA, 'utf8');
+  res.writeHead(200, headersPadrao({
+    'Content-Type': 'text/html; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Content-Length': corpo.length
+  }));
+  res.end(corpo);
+}
+
 /* ---------------- servidor ---------------- */
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const pathname = url.pathname;
 
-  /* Durante o boot o servidor JÁ escuta (Hostinger exige listen() rápido).
-     Antes de pronto: responde 503 "inicializando". Se o boot falhou,
-     responde com o MOTIVO no corpo (a app fica viva só para diagnóstico;
-     em produção ela nunca serve a aplicação nesse estado). */
-  if (global.__CC_BOOT_ERROR) {
-    res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
-    return res.end('Corte Comigo — erro de inicialização:\n\n' +
-      String(global.__CC_BOOT_ERROR) + '\n\nDetalhes em boot-error.log na raiz do app.');
-  }
-  if (!global.__CC_BOOT_READY) {
-    res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
-    return res.end('Corte Comigo inicializando... recarregue em instantes.');
-  }
-
+  /* /health responde JÁ, antes do boot terminar: é o sinal que a página
+     de espera usa para recarregar no instante exato em que o app prontou. */
   if (req.method === 'GET' && pathname === '/health') {
+    const pronto = !!global.__CC_BOOT_READY;
+    if (!pronto) return json(res, 200, { ok: false, ready: false, erro: !!global.__CC_BOOT_ERROR });
     return void (async () => {
       let ok = false;
       try {
@@ -1235,8 +1264,36 @@ const server = http.createServer((req, res) => {
         ok = !!(r && r.rows && r.rows[0] && r.rows[0].ok === 1);
       } catch (e) { ok = false; }
       /* resposta mínima — sem versão/stack/nome de servidor */
-      json(res, ok ? 200 : 503, { ok });
+      json(res, ok ? 200 : 503, { ok, ready: true });
     })();
+  }
+
+  /* Durante o boot o servidor JÁ escuta (Hostinger exige listen() rápido).
+     Enquanto não estiver pronto: navegação recebe a página de espera,
+     assets são servidos normalmente (CSS/JS não dependem do banco) e a
+     API responde 503 com Retry-After. Se o boot falhou, responde com o
+     MOTIVO no corpo (a app fica viva só para diagnóstico; em produção
+     ela nunca serve a aplicação nesse estado). */
+  if (global.__CC_BOOT_ERROR) {
+    res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+    return res.end('Corte Comigo — erro de inicialização:\n\n' +
+      String(global.__CC_BOOT_ERROR) + '\n\nDetalhes em boot-error.log na raiz do app.');
+  }
+  if (!global.__CC_BOOT_READY) {
+    const ehApi = pathname === '/api/rpc' ||
+      pathname.indexOf('/api/') === 0 || pathname.indexOf('/webhooks/') === 0;
+    const querPagina = req.method === 'GET' &&
+      (String(req.headers.accept || '').indexOf('text/html') >= 0 || path.extname(pathname) === '');
+    if (!ehApi && querPagina) return void paginaEspera(res);
+    if (!ehApi && (req.method === 'GET' || req.method === 'HEAD')) {
+      return void servirEstatico(req, res, url);
+    }
+    res.setHeader('Retry-After', '1');
+    return json(res, 503, {
+      ok: false,
+      code: 'inicializando',
+      error: 'O sistema está iniciando. Tente novamente em 1 segundo.'
+    });
   }
   /* Identifica qual build esta no ar — a tela de login mostra isso para
      confirmar, em 1 segundo, se o redeploy realmente subiu o código novo.
@@ -1318,6 +1375,17 @@ function bancoRemoto() {
     return false;
   }
 }
+
+/* Duas instâncias ao mesmo tempo (ex.: launcher + start manual) não podem
+   derrubar o processo com um stack trace: a segunda apenas encerra em paz. */
+server.on('error', (err) => {
+  if (err && err.code === 'EADDRINUSE') {
+    console.log('[boot] porta ' + PORTA + ' já está em uso — outra instância está no ar.');
+    process.exit(0);
+  }
+  console.error('[boot] erro no servidor HTTP:', err);
+  process.exit(1);
+});
 
 (async function iniciar() {
   /* LISTEN IMEDIATO: a Hostinger mata o processo se listen() não vier em

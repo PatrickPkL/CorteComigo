@@ -1,8 +1,8 @@
 /* ============================================================
    Corte Comigo – public/js/telainicial.js
-   Coreografia da splash: logo surge (fade-in), pausa, a tela
-   preta some (fade-out) e o nó é removido do DOM revelando a
-   página. Total ≈ 2,8s em toda visita.
+   Splash curta: a página aparece praticamente na hora.
+   (Antes eram 2,8s de tela preta em TODA visita — o site parecia
+   "não abrir". Agora é só um flash de marca de ~0,4s.)
    Também renderiza os planos e preços (sempre visíveis) para
    que qualquer visitante possa ver e assinar.
    ============================================================ */
@@ -27,9 +27,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
   /* respeita quem prefere menos movimento */
   const reduz = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const T_ENTRA = reduz ? 0 : 900;   // fade-in da logo
-  const T_PARA  = reduz ? 300 : 1200; // pausa com a tela cheia
-  const T_SAI   = reduz ? 0 : 700;   // fade-out da tela preta
+  const T_ENTRA = reduz ? 0 : 120;   // fade-in da logo
+  const T_PARA  = reduz ? 0 : 160;   // pausa com a tela cheia
+  const T_SAI   = reduz ? 0 : 180;   // fade-out da tela preta
 
   requestAnimationFrame(() => splash.classList.add('splash-pronta'));
 
