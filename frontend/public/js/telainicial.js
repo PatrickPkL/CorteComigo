@@ -1,42 +1,16 @@
 /* ============================================================
    Corte Comigo – public/js/telainicial.js
-   Splash curta: a página aparece praticamente na hora.
-   (Antes eram 2,8s de tela preta em TODA visita — o site parecia
-   "não abrir". Agora é só um flash de marca de ~0,4s.)
+   A página não tem mais splash: o hero é o primeiro conteúdo
+   pintado, então o visitante vê o site imediatamente.
    Também renderiza os planos e preços (sempre visíveis) para
    que qualquer visitante possa ver e assinar.
    ============================================================ */
 
 document.addEventListener('DOMContentLoaded', () => {
-  const splash = document.getElementById('splash');
-  if (!splash) return;
-
-  /* fallback: se a imagem faltar, troca por marca em texto */
-  const logo = document.getElementById('splash-logo');
-  logo?.addEventListener('error', () => {
-    const marca = document.createElement('div');
-    marca.className = 'splash-marca';
-    marca.innerHTML = 'Corte<span>Certo</span>';
-    logo.replaceWith(marca);
-  });
-
-  /* logo do hero: se a imagem faltar, esconde */
+  /* imagem ausente no hero: esconde em vez do ícone quebrado */
   document.querySelectorAll('img.hero-logo').forEach(img => {
     img.addEventListener('error', () => { img.style.display = 'none'; });
   });
-
-  /* respeita quem prefere menos movimento */
-  const reduz = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  const T_ENTRA = reduz ? 0 : 120;   // fade-in da logo
-  const T_PARA  = reduz ? 0 : 160;   // pausa com a tela cheia
-  const T_SAI   = reduz ? 0 : 180;   // fade-out da tela preta
-
-  requestAnimationFrame(() => splash.classList.add('splash-pronta'));
-
-  setTimeout(() => {
-    splash.classList.add('splash-saindo');
-    setTimeout(() => splash.remove(), T_SAI + 60);
-  }, T_ENTRA + T_PARA);
 
   /* área de autenticação no header (shared.js) */
   if (typeof renderNavAuth === 'function') renderNavAuth();

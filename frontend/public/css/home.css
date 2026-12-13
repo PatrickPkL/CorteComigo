@@ -1,75 +1,11 @@
 /* ============================================================
    Corte Comigo – public/css/home.css
-   Tela inicial: splash animada (fundo preto + logo) e hero.
-   ============================================================ */
+   Tela inicial: hero e seções públicas.
+   (A splash de tela preta foi removida: a página aparece na hora.)
+   ============================================================
 
-/* ---------------- splash ---------------- */
 
-.splash {
-  position: fixed;
-  inset: 0;                       /* cobre 100% da viewport */
-  z-index: 9999;
-  background: #000;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-}
-
-.splash img {
-  width: min(340px, 72vw);
-  height: auto;
-  opacity: 0;                     /* invisível até o fade-in */
-  transform: scale(0.96);
-  will-change: opacity, transform;
-}
-
-/* estado controlado pelo JS: dispara o surgimento suave da logo */
-.splash.splash-pronta img {
-  animation: logoEntra 0.25s ease forwards;
-}
-
-/* estado final: tela inteira desaparece suavemente */
-.splash.splash-saindo {
-  animation: splashSai 0.18s ease forwards;
-  pointer-events: none;
-}
-
-@keyframes logoEntra {
-  from { opacity: 0; transform: scale(0.96); }
-  to   { opacity: 1; transform: scale(1); }
-}
-
-@keyframes splashSai {
-  from { opacity: 1; }
-  to   { opacity: 0; }
-}
-
-/* fallback caso a imagem não carregue (troca por marca em texto) */
-.splash-marca {
-  font-size: clamp(28px, 6vw, 44px);
-  font-weight: 800;
-  letter-spacing: -0.5px;
-  color: #fff;
-  opacity: 0;
-}
-.splash.splash-pronta .splash-marca {
-  animation: logoEntra 0.25s ease forwards;
-}
-.splash-marca span { color: var(--brass); }
-
-/* acessibilidade: quem prefere menos movimento pula a coreografia */
-@media (prefers-reduced-motion: reduce) {
-  .splash img,
-  .splash.splash-pronta img,
-  .splash-marca,
-  .splash.splash-pronta .splash-marca {
-    animation-duration: 0.01s;
-    animation-delay: 0s;
-  }
-  .splash.splash-saindo { animation-duration: 0.01s; }
-}
-
-/* ---------------- hero da página revelada ---------------- */
+/* ---------------- hero ---------------- */
 
 .hero-home {
   min-height: calc(100vh - 320px);

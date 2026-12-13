@@ -121,6 +121,9 @@ const MIME = {
   '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
@@ -1175,10 +1178,15 @@ function servirEstatico(req, res, url) {
        com revalidação — sem risco de servir versão velha após deploy. */
     const etag = '"' + crypto.createHash('sha1').update(dados).digest('hex').slice(0, 20) + '"';
     const ehHtml = ext === '.html';
-    /* HTML sempre revalida; assets ficam 5 min no navegador e depois
-       revalidam por ETag (304 barato). Janela curta evita asset velho
-       logo após um deploy. */
-    const cacheControl = ehHtml ? 'no-cache' : 'public, max-age=300, must-revalidate';
+    /* HTML sempre revalida; fontes ficam em cache longo (arquivo fixo,
+       quase nunca muda) e imagens por 1 dia. JS/CSS seguem 5 min com
+       revalidação por ETag para não servir versão velha após deploy. */
+    const ehFonte = ext === '.woff2' || ext === '.woff' || ext === '.ttf';
+    const ehImagem = /^\.(png|jpe?g|gif|webp|svg|ico)$/.test(ext);
+    const cacheControl = ehHtml ? 'no-cache'
+      : ehFonte ? 'public, max-age=31536000, immutable'
+      : ehImagem ? 'public, max-age=86400'
+      : 'public, max-age=300, must-revalidate';
 
     const ifNoneMatch = req.headers['if-none-match'];
     if (ifNoneMatch && ifNoneMatch === etag) {
