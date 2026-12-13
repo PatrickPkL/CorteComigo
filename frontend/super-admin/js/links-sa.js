@@ -170,6 +170,10 @@ document.addEventListener('DOMContentLoaded', function () {
     wrapAtivo.hidden = !link;
     btnSalvar.disabled = false;
     btnSalvar.textContent = 'Salvar link';
+    // Garantir que os campos estejam sempre habilitados
+    campoNome.disabled = false;
+    campoPct.disabled = false;
+    campoAtivo.disabled = false;
     modal.classList.add('show');
     setTimeout(function () { campoNome.focus(); }, 30);
   }
