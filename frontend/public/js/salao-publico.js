@@ -5,12 +5,13 @@
    + escolha automática de profissional (DT-03/DT-04).
    ============================================================ */
 
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
   const params = new URLSearchParams(window.location.search);
   const lojaId = params.get('id') || '';
 
-  /* Pacote único: evita 6–7 XHRs síncronos em sequência na abertura.
-     Se o servidor ainda não tiver paginaPublica, cai no modo antigo. */
+  /* Caminho rápido: GET público cacheável (assíncrono, não congela a tela).
+     Se o servidor ainda não tiver o endpoint, cai no pacote antigo via RPC
+     e, por último, no modo individual. */
   let loja = null;
   let pacoteOk = false;
   let horariosTodas = [];
@@ -18,18 +19,31 @@ document.addEventListener('DOMContentLoaded', () => {
   let profissionais = [];
   let servicos = [];
   let reviewsGerais = [];
+
+  let pacote = null;
   try {
-    const pacote = API.paginaPublica(lojaId);
-    if (pacote && pacote.loja) {
-      loja = pacote.loja;
-      horariosTodas = pacote.horarios || [];
-      fotos = pacote.galeria || [];
-      profissionais = pacote.profissionais || [];
-      servicos = pacote.servicos || [];
-      reviewsGerais = pacote.reviews || [];
-      pacoteOk = true;
+    const resp = await fetch('/api/public/salao?id=' + encodeURIComponent(lojaId),
+      { headers: { 'Accept': 'application/json' } });
+    if (resp.ok) {
+      const j = await resp.json();
+      if (j && j.ok && j.data) pacote = j.data;
     }
-  } catch (e) { /* versão antiga do servidor: modo individual abaixo */ }
+  } catch (e) { /* sem endpoint/rede: fallback abaixo */ }
+
+  if (!pacote) {
+    try { pacote = API.paginaPublica(lojaId); }
+    catch (e) { /* versão antiga do servidor: modo individual abaixo */ }
+  }
+
+  if (pacote && pacote.loja) {
+    loja = pacote.loja;
+    horariosTodas = pacote.horarios || [];
+    fotos = pacote.galeria || [];
+    profissionais = pacote.profissionais || [];
+    servicos = pacote.servicos || [];
+    reviewsGerais = pacote.reviews || [];
+    pacoteOk = true;
+  }
   if (!loja) {
     try { loja = API.getLoja(lojaId); }
     catch (e) { window.location.href = '/catalogo'; return; }

@@ -3,7 +3,7 @@
    Catálogo público com busca server-like (RF-050..054) + paginação.
    ============================================================ */
 
-document.addEventListener('DOMContentLoaded', () => {
+document.addEventListener('DOMContentLoaded', async () => {
   const grid = document.getElementById('grid-saloes');
   const estadoVazio = document.getElementById('estado-vazio');
   const busca = document.getElementById('busca-salao');
@@ -15,6 +15,30 @@ document.addEventListener('DOMContentLoaded', () => {
 
   let currentPage = 1;
   const LIMIT = 12;
+  let renderSeq = 0;      // ignora resposta antiga que chega depois de outra
+  let sugestoesSeq = 0;
+
+  /* GET público cacheável: não bloqueia a thread e deixa o navegador/CDN
+     reaproveitar a resposta. Se o endpoint não existir, o chamador cai
+     no RPC síncrono antigo. */
+  async function getPublico(caminho, params) {
+    try {
+      let qs = '';
+      if (params) {
+        const usp = new URLSearchParams();
+        Object.keys(params).forEach(k => {
+          const v = params[k];
+          if (v !== undefined && v !== null && v !== '') usp.set(k, v);
+        });
+        const s = usp.toString();
+        if (s) qs = '?' + s;
+      }
+      const r = await fetch(caminho + qs, { headers: { 'Accept': 'application/json' } });
+      if (!r.ok) return null;
+      const j = await r.json();
+      return (j && j.ok) ? j.data : null;
+    } catch (e) { return null; }
+  }
 
   function intAbreviado(n) {
     n = Number(n || 0);
@@ -53,9 +77,14 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /* ---------- filtros dinâmicos (cidades e serviços reais) ---------- */
-  function popularFiltros() {
+  async function popularFiltros() {
     let lojas = [];
-    try { lojas = API.buscar({ type: 'shops', limit: 100 }).items; } catch (e) { return; }
+    const resLojas = await getPublico('/api/public/busca', { type: 'shops', limit: 100 });
+    if (resLojas && resLojas.items) {
+      lojas = resLojas.items;
+    } else {
+      try { lojas = API.buscar({ type: 'shops', limit: 100 }).items; } catch (e) { return; }
+    }
 
     if (filtroCidade) {
       const cidades = Array.from(new Set(
@@ -69,9 +98,11 @@ document.addEventListener('DOMContentLoaded', () => {
     if (filtroServico) {
       const nomes = new Set();
       lojas.forEach(l => (l.tags || []).forEach(t => nomes.add(t)));
-      try {
-        API.servicosPublicos().forEach(s => nomes.add(s.name));
-      } catch (e) { /* noop */ }
+      let servicos = await getPublico('/api/public/servicos');
+      if (!Array.isArray(servicos)) {
+        try { servicos = API.servicosPublicos(); } catch (e) { servicos = []; }
+      }
+      servicos.forEach(s => nomes.add(s.name));
       const ordenados = Array.from(nomes).sort((a, b) => a.localeCompare(b));
       filtroServico.innerHTML = '<option value="">Todos os serviços</option>' +
         ordenados.map(n => '<option value="' + esc(n) + '">' + esc(n) + '</option>').join('');
@@ -79,24 +110,30 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /* ---------- listagem ---------- */
-  function render() {
+  async function render() {
+    const seq = ++renderSeq;
     const termo = busca?.value.trim() || '';
     const cidade = filtroCidade?.value || '';
     const servico = filtroServico?.value || '';
 
-    let res;
-    try {
-      res = API.buscar({
-        type: servico ? 'services' : 'shops',
-        q: servico || termo,
-        city: cidade,
-        limit: LIMIT,
-        page: currentPage,
-        sort: termo ? 'relevance' : 'rating'
-      });
-    } catch (e) {
-      showToast(msgErro(e), 'error');
-      return;
+    const params = {
+      type: servico ? 'services' : 'shops',
+      q: servico || termo,
+      city: cidade,
+      limit: LIMIT,
+      page: currentPage,
+      sort: termo ? 'relevance' : 'rating'
+    };
+
+    let res = await getPublico('/api/public/busca', params);
+    if (seq !== renderSeq) return;
+    if (!res) {
+      try {
+        res = API.buscar(params);
+      } catch (e) {
+        showToast(msgErro(e), 'error');
+        return;
+      }
     }
 
     const items = res.items || [];
@@ -145,13 +182,20 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   /* ---------- autocomplete (RF-054) ---------- */
-  function renderSugestoes() {
+  async function renderSugestoes() {
     if (!sugestoesBox) return;
     const q = busca.value.trim();
     if (q.length < 2) { sugestoesBox.innerHTML = ''; sugestoesBox.hidden = true; return; }
 
+    const seq = ++sugestoesSeq;
     let sugs = [];
-    try { sugs = API.sugestoes(q).suggestions; } catch (e) { /* noop */ }
+    const r = await getPublico('/api/public/sugestoes', { q });
+    if (seq !== sugestoesSeq) return;
+    if (r && r.suggestions) {
+      sugs = r.suggestions;
+    } else {
+      try { sugs = API.sugestoes(q).suggestions; } catch (e) { /* noop */ }
+    }
     if (!sugs.length) { sugestoesBox.innerHTML = ''; sugestoesBox.hidden = true; return; }
 
     sugestoesBox.hidden = false;
@@ -195,13 +239,15 @@ document.addEventListener('DOMContentLoaded', () => {
   function buscarLojas() {
     btnGeo.disabled = true;
     btnGeo.textContent = 'Buscando...';
-    navigator.geolocation.getCurrentPosition(function(pos) {
+    navigator.geolocation.getCurrentPosition(async function(pos) {
       try {
-        var res = API.lojasProximas({
+        const coords = {
           lat: pos.coords.latitude,
           lng: pos.coords.longitude,
           raio: 30
-        });
+        };
+        let res = await getPublico('/api/public/proximas', coords);
+        if (!res) res = API.lojasProximas(coords);
         const items = res.items || [];
         grid.innerHTML = items.map(cardLoja).join('');
         if (estadoVazio) estadoVazio.style.display = items.length ? 'none' : '';

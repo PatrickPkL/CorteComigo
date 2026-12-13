@@ -198,24 +198,16 @@
     let lojaId = lojaFixada;  // salão ativo no chat
     let lojaNome = '';
 
-    function carregarSaloes() {
+    /* Tudo aqui é assíncrono: um XHR síncrono no load travava a thread
+       principal por dezenas de ms (a "barra de carregando" do navegador). */
+    async function carregarSaloes() {
       try {
-        const r = rpcSincrono('buscar', [{ type: 'shops', limit: 100 }]);
+        const r = await chatRpc('buscar', [{ type: 'shops', limit: 100 }]);
         saloes = (r && r.items) || [];
       } catch (e) { saloes = []; }
       if (!lojaId && saloes.length) {
         lojaId = saloes[0].id;
       }
-    }
-    /* fallback síncrono só para a listagem inicial (sem bloquear o chat) */
-    function rpcSincrono(metodo, args) {
-      const xhr = new XMLHttpRequest();
-      xhr.open('POST', '/api/rpc', false);
-      xhr.setRequestHeader('Content-Type', 'application/json');
-      xhr.send(JSON.stringify({ method: metodo, args: args || [] }));
-      const data = JSON.parse(xhr.responseText || '{}');
-      if (!data || data.ok !== true) throw new Error((data && data.error) || 'rpc');
-      return data.data;
     }
 
     function nomeDoLoja(id) {
@@ -235,6 +227,7 @@
     btn.type = 'button';
     btn.innerHTML = '<span class="cc-icone">&#128172;</span><span>Fale com a gente</span>';
     document.body.appendChild(btn);
+    btn.style.display = 'none';   // aparece só depois que os salões carregam
 
     const panel = document.createElement('div');
     panel.id = 'cc-chat-panel';
@@ -513,18 +506,35 @@
       if (timer) { clearInterval(timer); timer = null; }
     }
 
-    /* ---------- inicialização ---------- */
-    carregarSaloes();
-    if (lojaFixada) {
-      try { lojaNome = (rpcSincrono('getLoja', [lojaFixada]) || {}).name || ''; } catch (e) { /* noop */ }
+    /* ---------- inicialização (fora do caminho crítico) ----------
+       O widget não pode atrasar a primeira pintura: os dados do salão
+       chegam depois do load, quando o navegador estiver livre. */
+    async function iniciarChat() {
+      await carregarSaloes();
+      /* Numa abertura fria o catálogo pode ainda não estar no ar: tenta
+         por alguns segundos antes de esconder o botão do chat. */
+      for (let i = 0; i < 6 && !lojaFixada && !saloes.length; i++) {
+        await new Promise(r => setTimeout(r, 1000));
+        await carregarSaloes();
+      }
+      if (lojaFixada) {
+        try { lojaNome = ((await chatRpc('getLoja', [lojaFixada])) || {}).name || ''; } catch (e) { /* noop */ }
+      } else {
+        lojaNome = nomeDoLoja(lojaId);
+      }
+      if (!lojaFixada && !saloes.length) {
+        btn.style.display = 'none';
+        return;
+      }
+      if (local.lojaId === lojaId && local.threadId) threadId = local.threadId;
+      montarSeletor();
+      btn.style.display = '';
+    }
+
+    if ('requestIdleCallback' in window) {
+      requestIdleCallback(iniciarChat, { timeout: 2500 });
     } else {
-      lojaNome = nomeDoLoja(lojaId);
+      setTimeout(iniciarChat, 400);
     }
-    if (!lojaFixada && !saloes.length) {
-      btn.style.display = 'none';
-      return;
-    }
-    if (local.lojaId === lojaId && local.threadId) threadId = local.threadId;
-    montarSeletor();
   });
 })();

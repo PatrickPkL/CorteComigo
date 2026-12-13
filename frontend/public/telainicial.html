@@ -6,6 +6,10 @@
 <base href="/public/">
 <link rel="icon" type="image/jpeg" href="assets/cortecomigologo.jpg">
 <title>Corte Comigo — Agende seu horário</title>
+<!-- Preload do que aparece na primeira dobra: evita a "onda" de carregamento -->
+<link rel="preload" href="../shared/fonts/fraunces-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="../shared/fonts/work-sans-latin.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="assets/cortecomigologo.jpg" as="image" fetchpriority="high">
 <script src="../shared/js/tema-inicio.js"></script>
 <script src="../shared/js/cookie-consent.js" defer></script>
 <script src="../shared/js/referral.js" defer></script>
@@ -16,11 +20,6 @@
 <link rel="stylesheet" href="../shared/css/cookie-consent.css">
 </head>
 <body data-page="telainicial">
-
-<!-- ===== SPLASH: cobre a viewport e revela a página ao terminar ===== -->
-<div id="splash" class="splash" aria-hidden="true">
-  <img id="splash-logo" src="assets/cortecomigologo.jpg" alt="Corte Comigo">
-</div>
 
 <header class="public-header">
   <div class="brand">Corte<span>Comigo</span></div>
@@ -34,7 +33,7 @@
 
 <main class="public-main">
   <section class="hero-home">
-    <img class="hero-logo" src="assets/cortecomigologo.jpg" alt="">
+    <img class="hero-logo" src="assets/cortecomigologo.jpg" alt="" width="120" height="120" fetchpriority="high" decoding="async">
     <span class="eyebrow">Bem-vindo</span>
     <h1>Seu corte, na hora certa.</h1>
     <p>Agende em segundos nas melhores barbearias e salões — sem fila, sem ligação.</p>

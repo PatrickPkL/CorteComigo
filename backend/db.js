@@ -34,6 +34,7 @@ window.DB = (function () {
   var _queue = Promise.resolve();
   var _syncPendente = false;  // agrupa vários salvar() num único syncAll
   var _versoes = {};          // versão por coleção (invalida índices de memória)
+  var _rev = 0;               // revisão global: sobe a cada salvar() (invalida caches)
 
   /* ---------------- helpers de data (hora local, mata DT-11) ---------------- */
 
@@ -101,6 +102,7 @@ window.DB = (function () {
 
   function salvar() {
     if (!_loaded) return;
+    _rev++;
     _scheduleSync();
   }
 
@@ -292,13 +294,24 @@ window.DB = (function () {
 
   async function init() {
     if (_loaded) return;
+    const tInicio = Date.now();
     const obj = { v: DB_VERSION, meta: { seq: 2000 } };
     pg_map.BY_COLECAO.favorites = null;
 
-    for (const m of pg_map.MAP) {
-      const rows = await asAdmin(trx => trx(m.tabela).select('*'));
-      obj[m.colecao] = rows.map(r => m.toMem(r));
+    /* Carga em paralelo: cada tabela custa uma transação (BEGIN/SET ROLE/
+       SELECT/COMMIT). Em série, 25 tabelas = ~100 idas ao banco antes de
+       o site abrir. Com 8 trabalhadores o boot termina em ~1/4 do tempo. */
+    const fila = pg_map.MAP.slice();
+    const CONCORRENCIA = 8;
+    async function trabalhador() {
+      while (fila.length) {
+        const m = fila.shift();
+        const rows = await asAdmin(trx => trx(m.tabela).select('*'));
+        obj[m.colecao] = rows.map(r => m.toMem(r));
+      }
     }
+    await Promise.all(Array.from(
+      { length: Math.min(CONCORRENCIA, fila.length) }, trabalhador));
 
     // coleções presentes no modelo antigo mas sem tabela própria
     obj.favorites = [];
@@ -313,10 +326,13 @@ window.DB = (function () {
     pg_map.MAP.forEach(m => { _orig[m.colecao] = _deep(db[m.colecao]); });
     _orig.favorites = [];
 
-    // purge de sessões/códigos expirados
-    await purgePersistidos();
-
     _loaded = true;
+    console.log('[db] carga ' + (Date.now() - tInicio) + 'ms (' + pg_map.MAP.length + ' tabelas)');
+
+    /* Purga de sessões/códigos expirados NÃO segura o boot: são DELETEs que
+       não influenciam o app (a expiração já é checada em memória). Antes,
+       essas idas ao banco entravam no caminho crítico do "abrir o site". */
+    purgePersistidos().catch(e => console.error('[db][purge]', e && (e.message || e)));
   }
 
   async function purgePersistidos() {
@@ -361,6 +377,7 @@ window.DB = (function () {
     proximoId: nextId,
     reset,
     versao: colecao => (_versoes[colecao] || 0),
+    rev: () => _rev,
 
     // datas/horas
     hojeISO, addDiasISO, parseISO, diaSemana, agoraMinutos,
