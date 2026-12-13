@@ -1411,6 +1411,18 @@ server.on('error', (err) => {
       }
     }
     if (!bancoOk) {
+      /* Banco ainda subindo (ex.: Docker Desktop acabou de iniciar junto
+         com o Windows): em vez de morrer e deixar o site em erro até
+         reiniciar o processo, esperamos. A página de espera fica em
+         "Preparando o Corte Comigo…" e recarrega sozinha quando o boot
+         terminar — até ~6 minutos, que cobre o Docker frio. */
+      for (let i = 0; !bancoOk && i < 120; i++) {
+        if (i % 5 === 0) console.log('[boot] aguardando o PostgreSQL na porta 5432...');
+        await new Promise(r => setTimeout(r, 2000));
+        bancoOk = await portaAberta(5432);
+      }
+    }
+    if (!bancoOk) {
       const urlInfo = process.env.DATABASE_URL
         ? 'DATABASE_URL está definida mas o host "' + (function () { try { return String(new URL(process.env.DATABASE_URL).host); } catch (e) { return '<URL inválida>'; } })() + '" não respondeu na porta 5432.'
         : 'DATABASE_URL NÃO está definida no servidor.';
