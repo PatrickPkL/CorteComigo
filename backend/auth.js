@@ -409,7 +409,9 @@ function usuarioComSenhaPorIdentidade(db, ident) {
             role: dados.role === 'dono' ? 'dono' : 'cliente',
             salon_name: String(dados.salon_name || '').trim(),
             senha_hash: senhaHash,
-            aceite_privacidade: !!(dados.aceite_privacidade || dados.aceiteTermos || dados.termosAceitos || dados.termsAccepted)
+            aceite_privacidade: !!(dados.aceite_privacidade || dados.aceiteTermos || dados.termosAceitos || dados.termsAccepted),
+            ref: dados.role === 'dono' ? String(dados.ref || '').trim().toUpperCase().slice(0, 20) : '',
+            visitor_id: dados.role === 'dono' ? String(dados.visitor_id || '').trim().slice(0, 128) : ''
           }
         : { modo: 'login' },
       created_at: new Date().toISOString()
@@ -612,6 +614,19 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       };
       db.users.push(usuario);
       if (usuario.role === 'dono') barbearia = provisionarSalao(usuario, p.salon_name);
+      /* Indicação: só o cadastro de um NOVO dono conta. A validação de
+         que o link/visitante existem fica em api.js; falha aqui nunca
+         pode impedir o cadastro. */
+      if (usuario.role === 'dono' && barbearia) {
+        try {
+          var _refInternal = (typeof window !== 'undefined') ? window.__CC_INTERNAL : null;
+          if (_refInternal && typeof _refInternal.atribuirIndicacao === 'function') {
+            _refInternal.atribuirIndicacao(usuario, barbearia, p.ref, p.visitor_id);
+          }
+        } catch (e) {
+          console.error('[auth] falha ao atribuir indicação:', e && (e.error || e.message));
+        }
+      }
       /* email de onboarding para novo dono (10 dias grátis só quando a
          promoção está ligada pelo super-admin) */
       if (usuario.role === 'dono' && usuario.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(usuario.email)) {

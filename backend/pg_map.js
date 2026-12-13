@@ -458,6 +458,82 @@ const MAP = [
       status: r.status, visible_to_admin: r.visible_to_admin ? 1 : 0,
       created_at: toMemDate(r.created_at, 'iso'), updated_at: toMemDate(r.updated_at, 'iso')
     })
+  },
+  {
+    colecao: 'referral_links', tabela: 'referral_links', pk: 'id', dateOut: 'iso',
+    toPg: (l) => ({
+      id: l.id, code: l.code, name: l.name,
+      commission_pct: Number(l.commission_pct),
+      active: tagBool(l.active),
+      created_at: toPgDate(l.created_at) || new Date(),
+      updated_at: toPgDate(l.updated_at) || new Date()
+    }),
+    toMem: (r) => ({
+      id: r.id, code: r.code, name: r.name,
+      commission_pct: Number(r.commission_pct),
+      active: r.active ? 1 : 0,
+      created_at: toMemDate(r.created_at, 'iso'),
+      updated_at: toMemDate(r.updated_at, 'iso')
+    })
+  },
+  {
+    colecao: 'referral_visits', tabela: 'referral_visits', pk: 'id', dateOut: 'iso',
+    toPg: (v) => ({
+      id: v.id, link_id: v.link_id, visitor_hash: v.visitor_hash,
+      consent_version: v.consent_version,
+      visited_at: toPgDate(v.visited_at) || new Date()
+    }),
+    toMem: (r) => ({
+      id: r.id, link_id: r.link_id, visitor_hash: r.visitor_hash,
+      consent_version: r.consent_version,
+      visited_at: toMemDate(r.visited_at, 'iso')
+    })
+  },
+  {
+    colecao: 'referral_attributions', tabela: 'referral_attributions', pk: 'id', dateOut: 'iso',
+    toPg: (a) => ({
+      id: a.id, link_id: a.link_id, user_id: a.user_id,
+      barbershop_id: a.barbershop_id, visitor_hash: a.visitor_hash,
+      first_click_at: toPgDate(a.first_click_at) || new Date(),
+      attributed_at: toPgDate(a.attributed_at) || new Date()
+    }),
+    toMem: (r) => ({
+      id: r.id, link_id: r.link_id, user_id: r.user_id,
+      barbershop_id: r.barbershop_id, visitor_hash: r.visitor_hash,
+      first_click_at: toMemDate(r.first_click_at, 'iso'),
+      attributed_at: toMemDate(r.attributed_at, 'iso')
+    })
+  },
+  {
+    colecao: 'referral_commissions', tabela: 'referral_commissions', pk: 'id', dateOut: 'iso',
+    toPg: (c) => ({
+      id: c.id, payment_id: c.payment_id, link_id: c.link_id,
+      barbershop_id: c.barbershop_id, plan_id: c.plan_id || null,
+      base_amount_cents: Number(c.base_amount_cents) || 0,
+      commission_pct: Number(c.commission_pct),
+      commission_cents: Number(c.commission_cents) || 0,
+      status: c.status || 'pendente',
+      paid_at: toPgDate(c.paid_at) || null,
+      paid_by: c.paid_by || null,
+      canceled_at: toPgDate(c.canceled_at) || null,
+      cancel_reason: c.cancel_reason || null,
+      created_at: toPgDate(c.created_at) || new Date(),
+      updated_at: toPgDate(c.updated_at) || new Date()
+    }),
+    toMem: (r) => ({
+      id: r.id, payment_id: r.payment_id, link_id: r.link_id,
+      barbershop_id: r.barbershop_id, plan_id: r.plan_id,
+      base_amount_cents: Number(r.base_amount_cents) || 0,
+      commission_pct: Number(r.commission_pct),
+      commission_cents: Number(r.commission_cents) || 0,
+      status: r.status,
+      paid_at: r.paid_at ? toMemDate(r.paid_at, 'iso') : null,
+      paid_by: r.paid_by || null,
+      canceled_at: r.canceled_at ? toMemDate(r.canceled_at, 'iso') : null,
+      cancel_reason: r.cancel_reason || null,
+      created_at: toMemDate(r.created_at, 'iso'),
+      updated_at: toMemDate(r.updated_at, 'iso')
+    })
   }
 ];
 
@@ -498,7 +574,11 @@ const CASTS = {
   blocked_clients: { barbershop_id: 'uuid', client_id: 'uuid', created_at: 'timestamptz' },
   relatorios_diarios: { barbershop_id: 'uuid', data: 'date', faturamento: 'numeric', agendamentos: 'int', ticket: 'numeric', created_at: 'timestamptz' },
   platform_settings: { valor: 'jsonb', updated_at: 'timestamptz' },
-  reembolsos: { user_id: 'uuid', barbershop_id: 'uuid', status: 'reimb_status', visible_to_admin: 'boolean', created_at: 'timestamptz', updated_at: 'timestamptz' }
+  reembolsos: { user_id: 'uuid', barbershop_id: 'uuid', status: 'reimb_status', visible_to_admin: 'boolean', created_at: 'timestamptz', updated_at: 'timestamptz' },
+  referral_links: { commission_pct: 'numeric', active: 'boolean', created_at: 'timestamptz', updated_at: 'timestamptz' },
+  referral_visits: { link_id: 'uuid', visited_at: 'timestamptz' },
+  referral_attributions: { link_id: 'uuid', user_id: 'uuid', barbershop_id: 'uuid', first_click_at: 'timestamptz', attributed_at: 'timestamptz' },
+  referral_commissions: { payment_id: 'uuid', link_id: 'uuid', barbershop_id: 'uuid', plan_id: 'uuid', base_amount_cents: 'int', commission_pct: 'numeric', commission_cents: 'int', status: 'string', paid_at: 'timestamptz', canceled_at: 'timestamptz', created_at: 'timestamptz', updated_at: 'timestamptz' }
 };
 
 const BY_COLECAO = {};

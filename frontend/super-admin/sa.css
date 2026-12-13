@@ -821,6 +821,59 @@ p.sa-hint {
 .sa-quick:hover { color: var(--text); border-color: var(--brass); }
 .sa-input { width: 120px; }
 
+/* ---------- links de indicação ---------- */
+.links-toolbar {
+  display: flex;
+  justify-content: flex-start;
+  margin-bottom: 16px;
+}
+.links-url {
+  display: inline-block;
+  max-width: 520px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: .8rem;
+  color: var(--text-muted);
+}
+.links-acoes {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.sa-btn-mini {
+  padding: 5px 10px;
+  font-size: .75rem;
+  font-family: system-ui, -apple-system, sans-serif;
+}
+.link-info {
+  margin-bottom: 18px;
+}
+.link-voltar {
+  display: inline-block;
+  margin-bottom: 10px;
+  color: var(--text-muted);
+  font-size: .84rem;
+  text-decoration: none;
+}
+.link-voltar:hover { color: var(--brass); }
+.link-url-linha {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.link-url-linha code {
+  word-break: break-all;
+  color: var(--text);
+  font-size: .86rem;
+}
+.badge-paga {
+  background: rgba(46,204,113,.15);
+  color: var(--success);
+}
+
 /* ---------- responsive ---------- */
 @media (max-width: 768px) {
   .sa-sidebar { width: 60px; }

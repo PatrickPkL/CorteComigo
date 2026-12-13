@@ -163,6 +163,15 @@
       sub.updated_at = agoraISO();
     }
     DB.salvar();
+    /* Comissão de indicação: só pagamentos reais (demo nunca conta). */
+    try {
+      var _ind = (typeof window !== 'undefined') ? window.__CC_INTERNAL : null;
+      if (_ind && typeof _ind.registrarComissaoPagamento === 'function') {
+        _ind.registrarComissaoPagamento(pag);
+      }
+    } catch (e) {
+      console.error('[indicacao] falha ao registrar comissão:', e && (e.error || e.message));
+    }
     return true;
   }
 
@@ -495,6 +504,10 @@
         pag.refund_reason = 'mercadopago';
         pag.refund_id = pag.provider_id;
         DB.salvar();
+        var _indRef = (typeof window !== 'undefined') ? window.__CC_INTERNAL : null;
+        if (_indRef && typeof _indRef.cancelarComissaoPagamento === 'function') {
+          _indRef.cancelarComissaoPagamento(pag, 'estorno_mercadopago');
+        }
         recalcularPeriodoAposEstorno(pag.barbershop_id);
       } else if (situacao === 'CANCELLED') {
         pag.status = 'cancelled';
@@ -607,6 +620,14 @@
     pag.refund_reason = 'arrependimento_cdc49';
     pag.refund_id = refund_id;
     DB.salvar();
+    try {
+      var _ind = (typeof window !== 'undefined') ? window.__CC_INTERNAL : null;
+      if (_ind && typeof _ind.cancelarComissaoPagamento === 'function') {
+        _ind.cancelarComissaoPagamento(pag, 'arrependimento_cdc49');
+      }
+    } catch (e) {
+      console.error('[indicacao] falha ao cancelar comissão:', e && (e.error || e.message));
+    }
 
     /* Revoga os dias que o pagamento devolvido tinha concedido. */
     recalcularPeriodoAposEstorno(shop.id);
@@ -783,6 +804,14 @@
         pag.refund_reason = 'webhook_mercadopago';
         pag.refund_id = mpId;
         DB.salvar();
+        try {
+          var _ind = (typeof window !== 'undefined') ? window.__CC_INTERNAL : null;
+          if (_ind && typeof _ind.cancelarComissaoPagamento === 'function') {
+            _ind.cancelarComissaoPagamento(pag, 'estorno_webhook');
+          }
+        } catch (e) {
+          console.error('[indicacao] falha ao cancelar comissão:', e && (e.error || e.message));
+        }
         recalcularPeriodoAposEstorno(pag.barbershop_id);
       }
       return { ok: true, payment_db_id: pag.id, refunded: true };

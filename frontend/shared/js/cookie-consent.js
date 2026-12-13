@@ -11,6 +11,7 @@
   var bannerEl = null;
   var lastTrigger = null;
   var memoryDecision = null;
+  var consentListeners = [];
 
   function safeGetItem(key) {
     try { return window.localStorage.getItem(key); } catch (e) { return null; }
@@ -49,6 +50,29 @@
       timestamp: new Date().toISOString()
     };
     safeSetItem(STORAGE_KEY, JSON.stringify(memoryDecision));
+    emitDecision(memoryDecision);
+  }
+
+  function emitDecision(decision) {
+    for (var i = 0; i < consentListeners.length; i++) {
+      try { consentListeners[i](decision); } catch (e) { /* listener isolado */ }
+    }
+    try {
+      document.dispatchEvent(new CustomEvent('cc:consent', { detail: decision }));
+    } catch (e) { /* navegador sem CustomEvent */ }
+  }
+
+  function onChange(fn) {
+    if (typeof fn !== 'function') return function () {};
+    consentListeners.push(fn);
+    var atual = currentDecision();
+    if (atual) {
+      setTimeout(function () { try { fn(atual); } catch (e) { /* listener isolado */ } }, 0);
+    }
+    return function () {
+      var i = consentListeners.indexOf(fn);
+      if (i >= 0) consentListeners.splice(i, 1);
+    };
   }
 
   function deleteCookie(name) {
@@ -238,6 +262,7 @@
     }
     if (decision.marketing) loadMetaPixel();
     else revokeMetaPixel();
+    emitDecision(decision);
     if (bannerEl && !bannerEl.hidden) updateStatus(decision);
   }
 
@@ -250,6 +275,12 @@
     bindPreferenceLinks();
     window.addEventListener('storage', onStorage);
   }
+
+  window.CCCookieConsent = {
+    version: CONSENT_VERSION,
+    getDecision: currentDecision,
+    onChange: onChange
+  };
 
   init();
 })();

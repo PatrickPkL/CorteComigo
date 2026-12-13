@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="icon" type="image/jpeg" href="../public/assets/cortecomigologo.jpg">
+<title>Resultados do link · Super Admin · Corte Comigo</title>
+<script src="../shared/js/tema-inicio.js"></script>
+<link rel="stylesheet" href="../shared/css/base.css">
+<link rel="stylesheet" href="../shared/css/components.css">
+<link rel="stylesheet" href="sa.css">
+</head>
+<body>
+
+<aside class="sa-sidebar">
+  <div class="sa-sidebar-brand">Corte<span>Comigo</span></div>
+  <nav class="sa-sidebar-nav">
+    <a href="index.html">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><rect x="14" y="14" width="7" height="7"/></svg>
+      <span>Dashboard</span>
+    </a>
+    <a href="planos.html">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 1v22M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
+      <span>Planos</span>
+    </a>
+    <a href="links.html" class="active">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg>
+      <span>Links</span>
+    </a>
+    <a href="relatorios.html">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+      <span>Relatórios</span>
+    </a>
+    <a href="denuncias.html">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l2.4 4.8 5.6.8-4 3.9.9 5.5-4.9-2.6-4.9 2.6.9-5.5-4-3.9 5.6-.8z"/></svg>
+      <span>Denúncias</span>
+    </a>
+    <a href="suporte-sa.html">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 18v-6a9 9 0 0 1 18 0v6"/><path d="M21 19a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3zM3 19a2 2 0 0 0 2 2h1a2 2 0 0 0 2-2v-3a2 2 0 0 0-2-2H3z"/></svg>
+      <span>Suporte</span>
+    </a>
+    <a href="situacao.html">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M12 9v4"/></svg>
+      <span>Situação</span>
+    </a>
+    <a href="bot.html">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="8" width="20" height="12" rx="2"/><path d="M12 8V4"/><circle cx="12" cy="3" r="1"/><circle cx="8" cy="13" r="1"/><circle cx="16" cy="13" r="1"/><path d="M9 17h6"/></svg>
+      <span>Atendente</span>
+    </a>
+    <a href="chats.html">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z"/><path d="M8 9h8M8 13h5"/></svg>
+      <span>Chats</span>
+    </a>
+  </nav>
+  <div class="sa-sidebar-footer">
+    <a href="#" id="btn-sair">
+      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 01-2-2V5a2 2 0 012-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+      <span>Sair</span>
+    </a>
+  </div>
+</aside>
+
+<main class="sa-main">
+  <div class="sa-header">
+    <h1 id="link-titulo">Resultados do link</h1>
+    <button type="button" class="sa-btn-novo" id="btn-pagar-pendentes">Pagar pendentes</button>
+  </div>
+
+  <div class="link-info">
+    <a href="links.html" class="link-voltar">← Voltar para Links</a>
+    <div class="link-url-linha">
+      <code id="link-url">—</code>
+      <button type="button" class="sa-btn sa-btn-ghost sa-btn-mini" id="btn-copiar-url">Copiar</button>
+    </div>
+    <p class="sa-hint" id="link-status">—</p>
+  </div>
+
+  <div class="sa-stats-grid">
+    <div class="sa-stat-card">
+      <div class="sa-stat-label">Visitas</div>
+      <div class="sa-stat-value" id="stat-visitas">—</div>
+    </div>
+    <div class="sa-stat-card">
+      <div class="sa-stat-label">Visitantes únicos</div>
+      <div class="sa-stat-value" id="stat-visitantes">—</div>
+    </div>
+    <div class="sa-stat-card">
+      <div class="sa-stat-label">Cadastros de barbeiros</div>
+      <div class="sa-stat-value" id="stat-cadastros">—</div>
+    </div>
+    <div class="sa-stat-card">
+      <div class="sa-stat-label">Comissões pendentes</div>
+      <div class="sa-stat-value" id="stat-pendentes">—</div>
+    </div>
+    <div class="sa-stat-card">
+      <div class="sa-stat-label">Total devido</div>
+      <div class="sa-stat-value" id="stat-devido">—</div>
+    </div>
+    <div class="sa-stat-card">
+      <div class="sa-stat-label">Comissões pagas</div>
+      <div class="sa-stat-value" id="stat-pagas">—</div>
+    </div>
+    <div class="sa-stat-card">
+      <div class="sa-stat-label">Comissões canceladas</div>
+      <div class="sa-stat-value" id="stat-canceladas">—</div>
+    </div>
+  </div>
+
+  <div class="sa-card">
+    <div class="sa-card-head">
+      <h3>Barbeiros cadastrados</h3>
+    </div>
+    <div class="sa-table-wrap">
+      <table class="sa-table">
+        <thead>
+          <tr>
+            <th>Barbearia</th>
+            <th>Responsável</th>
+            <th>Primeira visita</th>
+            <th>Cadastro</th>
+          </tr>
+        </thead>
+        <tbody id="tbody-cadastros">
+          <tr><td colspan="4" class="sa-loading">Carregando...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="sa-card">
+    <div class="sa-card-head">
+      <h3>Comissões</h3>
+    </div>
+    <div class="sa-table-wrap">
+      <table class="sa-table">
+        <thead>
+          <tr>
+            <th>Barbearia</th>
+            <th>Plano</th>
+            <th>Valor pago</th>
+            <th>%</th>
+            <th>Comissão</th>
+            <th>Status</th>
+            <th>Pago em</th>
+            <th>Ações</th>
+          </tr>
+        </thead>
+        <tbody id="tbody-comissoes">
+          <tr><td colspan="8" class="sa-loading">Carregando...</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+</main>
+
+<script src="../shared/js/shared.js"></script>
+<script src="js/super-auth.js"></script>
+<script src="js/link-detalhe.js"></script>
+</body>
+</html>

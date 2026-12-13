@@ -1,0 +1,281 @@
+/* ============================================================
+   Corte Comigo – super-admin/js/link-detalhe.js
+   Resultados, cadastros e comissões de um link de indicação.
+   Requer super-auth.js carregado antes.
+   ============================================================ */
+
+document.addEventListener('DOMContentLoaded', function () {
+  'use strict';
+
+  saAuth.check();
+
+  var linkId = new URLSearchParams(window.location.search).get('id');
+  var btnSair = document.getElementById('btn-sair');
+  var btnPagar = document.getElementById('btn-pagar-pendentes');
+  var btnCopiar = document.getElementById('btn-copiar-url');
+  var urlAtual = '';
+
+  function brl(cents) {
+    return (Number(cents || 0) / 100).toLocaleString('pt-BR', {
+      style: 'currency', currency: 'BRL'
+    });
+  }
+
+  function dataHora(iso) {
+    if (!iso) return '—';
+    var d = new Date(iso);
+    if (isNaN(d.getTime())) return '—';
+    return d.toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
+  }
+
+  function urlDoLink(code) {
+    return window.location.origin + '/?ref=' + encodeURIComponent(code);
+  }
+
+  function vazio(colSpan, texto) {
+    var tr = document.createElement('tr');
+    var td = document.createElement('td');
+    td.colSpan = colSpan;
+    td.textContent = texto;
+    td.style.textAlign = 'center';
+    td.style.color = '#888';
+    td.style.padding = '32px 0';
+    tr.appendChild(td);
+    return tr;
+  }
+
+  function copiar() {
+    if (!urlAtual) return;
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(urlAtual).then(function () {
+        showToast('Link copiado.');
+      }).catch(function () { showToast('Não foi possível copiar.', 'error'); });
+      return;
+    }
+    var area = document.createElement('textarea');
+    area.value = urlAtual;
+    area.style.position = 'fixed';
+    area.style.opacity = '0';
+    document.body.appendChild(area);
+    area.select();
+    try { document.execCommand('copy'); showToast('Link copiado.'); }
+    catch (e) { showToast('Não foi possível copiar.', 'error'); }
+    document.body.removeChild(area);
+  }
+
+  function carregar() {
+    if (!linkId) {
+      showToast('Link não informado.', 'error');
+      return;
+    }
+    fetch('/api/super-admin/link/' + encodeURIComponent(linkId) + '/resultados', {
+      headers: saAuth.headers()
+    })
+      .then(function (res) {
+        if (res.status === 401 || res.status === 403) {
+          saAuth.logout();
+          return null;
+        }
+        return res.json();
+      })
+      .then(function (ret) {
+        if (!ret) return;
+        if (ret.error) { showToast(ret.error, 'error'); return; }
+        renderizar(ret.data);
+      })
+      .catch(function () {
+        showToast('Erro ao carregar resultados.', 'error');
+      });
+  }
+
+  function renderizar(dados) {
+    var link = dados.link || {};
+    var resumo = dados.resumo || {};
+    urlAtual = link.url || urlDoLink(link.code);
+
+    document.title = link.name + ' · Links · Corte Comigo';
+    document.getElementById('link-titulo').textContent = link.name || 'Link';
+    document.getElementById('link-url').textContent = urlAtual;
+    document.getElementById('link-status').textContent =
+      (link.active ? 'Link ativo' : 'Link inativo') +
+      ' · comissão de ' + String(link.commission_pct).replace('.', ',') + '%';
+
+    document.getElementById('stat-visitas').textContent = resumo.visitas || 0;
+    document.getElementById('stat-visitantes').textContent = resumo.visitantes_unicos || 0;
+    document.getElementById('stat-cadastros').textContent = resumo.cadastros || 0;
+    document.getElementById('stat-pendentes').textContent = brl(resumo.pendentes_cents);
+    document.getElementById('stat-devido').textContent = brl(resumo.total_devido_cents);
+    document.getElementById('stat-pagas').textContent = brl(resumo.pagas_cents);
+    document.getElementById('stat-canceladas').textContent = brl(resumo.canceladas_cents);
+
+    if (btnPagar) {
+      btnPagar.disabled = !(resumo.pendentes_cents > 0);
+      btnPagar.textContent = resumo.pendentes_cents > 0
+        ? 'Pagar pendentes (' + brl(resumo.pendentes_cents) + ')'
+        : 'Sem pendências';
+    }
+
+    renderCadastros(dados.cadastros || []);
+    renderComissoes(dados.comissoes || []);
+  }
+
+  function renderCadastros(lista) {
+    var tbody = document.getElementById('tbody-cadastros');
+    tbody.innerHTML = '';
+    if (!lista.length) {
+      tbody.appendChild(vazio(4, 'Nenhum barbeiro cadastrado por este link ainda.'));
+      return;
+    }
+    lista.forEach(function (c) {
+      var tr = document.createElement('tr');
+      var tdLoja = document.createElement('td');
+      tdLoja.textContent = c.loja_nome || '—';
+      var tdDono = document.createElement('td');
+      tdDono.textContent = c.dono_nome || '—';
+      if (c.dono_email) {
+        var email = document.createElement('div');
+        email.className = 'sa-data';
+        email.textContent = c.dono_email;
+        tdDono.appendChild(email);
+      }
+      var tdVisita = document.createElement('td');
+      tdVisita.className = 'sa-data';
+      tdVisita.textContent = dataHora(c.primeira_visita);
+      var tdCadastro = document.createElement('td');
+      tdCadastro.className = 'sa-data';
+      tdCadastro.textContent = dataHora(c.atribuido_em);
+      tr.appendChild(tdLoja);
+      tr.appendChild(tdDono);
+      tr.appendChild(tdVisita);
+      tr.appendChild(tdCadastro);
+      tbody.appendChild(tr);
+    });
+  }
+
+  function renderComissoes(lista) {
+    var tbody = document.getElementById('tbody-comissoes');
+    tbody.innerHTML = '';
+    if (!lista.length) {
+      tbody.appendChild(vazio(8, 'Nenhuma comissão gerada ainda.'));
+      return;
+    }
+    lista.forEach(function (c) {
+      var tr = document.createElement('tr');
+
+      var tdLoja = document.createElement('td');
+      tdLoja.textContent = c.loja_nome || '—';
+      var tdPlano = document.createElement('td');
+      tdPlano.textContent = c.plano_nome || '—';
+      var tdBase = document.createElement('td');
+      tdBase.textContent = brl(c.valor_base_cents);
+      var tdPct = document.createElement('td');
+      tdPct.textContent = String(c.percentual).replace('.', ',') + '%';
+      var tdValor = document.createElement('td');
+      tdValor.textContent = brl(c.valor_cents);
+      var tdStatus = document.createElement('td');
+      var badge = document.createElement('span');
+      badge.className = 'badge badge-' + c.status;
+      badge.textContent = c.status;
+      tdStatus.appendChild(badge);
+      var tdPago = document.createElement('td');
+      tdPago.className = 'sa-data';
+      tdPago.textContent = c.pago_em ? dataHora(c.pago_em) : '—';
+      if (c.pago_por) {
+        var por = document.createElement('div');
+        por.textContent = c.pago_por;
+        tdPago.appendChild(por);
+      }
+      var tdAcoes = document.createElement('td');
+      if (c.status === 'pendente') {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'sa-btn sa-btn-ghost sa-btn-mini';
+        btn.textContent = 'Marcar paga';
+        btn.addEventListener('click', function () { marcarPaga(c.id, btn); });
+        tdAcoes.appendChild(btn);
+      } else {
+        tdAcoes.textContent = '—';
+      }
+
+      tr.appendChild(tdLoja);
+      tr.appendChild(tdPlano);
+      tr.appendChild(tdBase);
+      tr.appendChild(tdPct);
+      tr.appendChild(tdValor);
+      tr.appendChild(tdStatus);
+      tr.appendChild(tdPago);
+      tr.appendChild(tdAcoes);
+      tbody.appendChild(tr);
+    });
+  }
+
+  function marcarPaga(id, btn) {
+    btn.disabled = true;
+    btn.textContent = 'Salvando...';
+    fetch('/api/super-admin/comissao/' + encodeURIComponent(id), {
+      method: 'PUT',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, saAuth.headers()),
+      body: JSON.stringify({})
+    })
+      .then(function (res) {
+        if (res.status === 401 || res.status === 403) { saAuth.logout(); return null; }
+        return res.json();
+      })
+      .then(function (ret) {
+        if (!ret) return;
+        if (ret.error) { showToast(ret.error, 'error'); btn.disabled = false; btn.textContent = 'Marcar paga'; return; }
+        showToast('Comissão marcada como paga.');
+        carregar();
+      })
+      .catch(function () {
+        showToast('Erro ao marcar comissão.', 'error');
+        btn.disabled = false;
+        btn.textContent = 'Marcar paga';
+      });
+  }
+
+  function pagarPendentes() {
+    if (!linkId) return;
+    if (!window.confirm('Confirmar o pagamento de TODAS as comissões pendentes deste link?')) return;
+    btnPagar.disabled = true;
+    var texto = btnPagar.textContent;
+    btnPagar.textContent = 'Pagando...';
+    fetch('/api/super-admin/link/' + encodeURIComponent(linkId) + '/comissoes/pagar', {
+      method: 'POST',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, saAuth.headers()),
+      body: JSON.stringify({})
+    })
+      .then(function (res) {
+        if (res.status === 401 || res.status === 403) { saAuth.logout(); return null; }
+        return res.json();
+      })
+      .then(function (ret) {
+        if (!ret) return;
+        if (ret.error) {
+          showToast(ret.error, 'error');
+          btnPagar.disabled = false;
+          btnPagar.textContent = texto;
+          return;
+        }
+        var qtd = (ret.data && ret.data.quantidade) || 0;
+        showToast(qtd + ' comissão(ões) marcada(s) como paga(s).');
+        carregar();
+      })
+      .catch(function () {
+        showToast('Erro ao pagar comissões.', 'error');
+        btnPagar.disabled = false;
+        btnPagar.textContent = texto;
+      });
+  }
+
+  if (btnCopiar) btnCopiar.addEventListener('click', copiar);
+  if (btnPagar) btnPagar.addEventListener('click', pagarPendentes);
+  if (btnSair) {
+    btnSair.addEventListener('click', function (ev) {
+      ev.preventDefault();
+      saAuth.logout();
+    });
+  }
+
+  carregar();
+});

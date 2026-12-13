@@ -206,6 +206,14 @@ document.addEventListener('DOMContentLoaded', () => {
     return !!(cb && cb.checked);
   }
 
+  function dadosIndicacao() {
+    const r = window.CCReferral;
+    return {
+      ref: (r && r.getRef && r.getRef()) || '',
+      visitor_id: (r && r.getVisitorId && r.getVisitorId()) || ''
+    };
+  }
+
   /* entrada — LOGIN tradicional e-mail + senha */
   document.getElementById('form-cli-login')?.addEventListener('submit', (e) => {
     e.preventDefault();
@@ -258,7 +266,9 @@ document.addEventListener('DOMContentLoaded', () => {
       email: document.getElementById('cli-email').value,
       role: 'cliente',
       senha: senha,
-      aceite_privacidade: consentiu(f)
+      aceite_privacidade: consentiu(f),
+      ref: dadosIndicacao().ref,
+      visitor_id: dadosIndicacao().visitor_id
     });
   });
 
@@ -282,7 +292,9 @@ document.addEventListener('DOMContentLoaded', () => {
       role: 'dono',
       salon_name: document.getElementById('cad-salao-nome').value,
       senha: senha,
-      aceite_privacidade: consentiu(f)
+      aceite_privacidade: consentiu(f),
+      ref: dadosIndicacao().ref,
+      visitor_id: dadosIndicacao().visitor_id
     });
   });
 

@@ -5106,11 +5106,378 @@ function enviarSolicitacaoLGPD(dados) {
     return { ok: true };
   }
 
+  /* ================= links de indicação ================= */
+
+  var _REFERRAL_ALFABETO = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+  function _referralSegredo() {
+    var s = (typeof process !== 'undefined' && process.env &&
+      (process.env.REFERRAL_HASH_SECRET || process.env.DB_ENCRYPT_KEY)) || '';
+    if (!s) err(500, 'Segredo de indicação não configurado.');
+    return s;
+  }
+
+  function _normalizarRef(v) {
+    return String(v == null ? '' : v).trim().toUpperCase();
+  }
+
+  function _hashVisitante(visitorId) {
+    var id = String(visitorId == null ? '' : visitorId).trim();
+    if (!/^[A-Za-z0-9_-]{8,128}$/.test(id)) return null;
+    return require('crypto').createHmac('sha256', _referralSegredo())
+      .update(id).digest('hex');
+  }
+
+  function _gerarCodigoLink() {
+    var crypto = require('crypto');
+    var db = _db();
+    db.referral_links = db.referral_links || [];
+    for (var tentativa = 0; tentativa < 20; tentativa++) {
+      var bytes = crypto.randomBytes(10);
+      var codigo = '';
+      for (var i = 0; i < bytes.length; i++) {
+        codigo += _REFERRAL_ALFABETO[bytes[i] & 31];
+      }
+      if (!db.referral_links.some(function(l) { return l.code === codigo; })) return codigo;
+    }
+    err(500, 'Não foi possível gerar o código do link. Tente novamente.');
+  }
+
+  function _linkPublico(l) {
+    var base = String((typeof process !== 'undefined' && process.env && process.env.APP_URL) ||
+      'https://cortecomigo.shop').replace(/\/+$/, '');
+    return {
+      id: l.id,
+      code: l.code,
+      name: l.name,
+      commission_pct: Number(l.commission_pct),
+      active: l.active ? 1 : 0,
+      url: base + '/?ref=' + encodeURIComponent(l.code),
+      criadoEm: l.created_at,
+      atualizadoEm: l.updated_at
+    };
+  }
+
+  /* Público (via REST /api/referral/track). Só grava depois do
+     consentimento de marketing; o id do navegador nunca é guardado
+     em claro — apenas o HMAC-SHA256. */
+  function _registrarVisitaIndicacao(dados) {
+    dados = dados || {};
+    var db = _db();
+    var codigo = _normalizarRef(dados.code);
+    var consentimento = String(dados.consent_version || '').trim().slice(0, 32);
+    if (!codigo || !consentimento) err(400, 'Dados de indicação incompletos.');
+    var visitorHash = _hashVisitante(dados.visitor_id);
+    if (!visitorHash) err(400, 'Identificador de visitante inválido.');
+
+    db.referral_visits = db.referral_visits || [];
+    var link = (db.referral_links || []).find(function(l) {
+      return l.code === codigo && l.active;
+    });
+    if (!link) return { ok: true, tracked: false };
+
+    /* Uma visita por sessão do navegador. O cliente já evita reenvio na
+       mesma sessão; a janela abaixo também impede spam em sequência. */
+    var limite = Date.now() - 30 * 60 * 1000;
+    var recente = db.referral_visits.some(function(v) {
+      return v.link_id === link.id && v.visitor_hash === visitorHash &&
+        Date.parse(v.visited_at || '') >= limite;
+    });
+    if (recente) return { ok: true, tracked: false };
+
+    db.referral_visits.push({
+      id: DB.proximoId(),
+      link_id: link.id,
+      visitor_hash: visitorHash,
+      consent_version: consentimento,
+      visited_at: agoraISO()
+    });
+    DB.salvar();
+    return { ok: true, tracked: true };
+  }
+
+  /* Interno: chamado no verifyCode do cadastro de DONO. Só atribui se
+     houver uma visita registrada com o mesmo link + visitante. Nunca
+     sobrescreve a primeira atribuição (unique por usuário e por loja). */
+  function _atribuirIndicacao(usuario, barbearia, ref, visitorId) {
+    try {
+      if (!usuario || usuario.role !== 'dono' || !barbearia) return false;
+      var codigo = _normalizarRef(ref);
+      if (!codigo) return false;
+      var visitorHash = _hashVisitante(visitorId);
+      if (!visitorHash) return false;
+      var db = _db();
+      db.referral_attributions = db.referral_attributions || [];
+      var link = (db.referral_links || []).find(function(l) {
+        return l.code === codigo && l.active;
+      });
+      if (!link) return false;
+      var visita = (db.referral_visits || []).find(function(v) {
+        return v.link_id === link.id && v.visitor_hash === visitorHash;
+      });
+      if (!visita) return false;
+      var primeiraVisita = Date.parse(visita.visited_at || '');
+      if (!isFinite(primeiraVisita) || Date.now() - primeiraVisita > 30 * 24 * 60 * 60 * 1000) {
+        return false;
+      }
+      var jaAtribuido = db.referral_attributions.some(function(a) {
+        return a.user_id === usuario.id || a.barbershop_id === barbearia.id;
+      });
+      if (jaAtribuido) return false;
+      db.referral_attributions.push({
+        id: DB.proximoId(),
+        link_id: link.id,
+        user_id: usuario.id,
+        barbershop_id: barbearia.id,
+        visitor_hash: visitorHash,
+        first_click_at: visita.visited_at,
+        attributed_at: agoraISO()
+      });
+      DB.salvar();
+      return true;
+    } catch (e) {
+      console.error('[indicacao] falha ao atribuir:', e && (e.error || e.message));
+      return false;
+    }
+  }
+
+  /* Interno: chamado pelo payments.js depois de aplicar um pagamento.
+     Comissão = valor bruto pago × percentual do link, congelados agora. */
+  function _registrarComissaoPagamento(pag) {
+    try {
+      if (!pag || !pag.id || pag.provider === 'demo') return false;
+      if (pag.status !== 'paid' || pag.refunded_at) return false;
+      var db = _db();
+      db.referral_commissions = db.referral_commissions || [];
+      if (db.referral_commissions.some(function(c) { return c.payment_id === pag.id; })) return false;
+      var attr = (db.referral_attributions || []).find(function(a) {
+        return a.barbershop_id === pag.barbershop_id;
+      });
+      if (!attr) return false;
+      var link = (db.referral_links || []).find(function(l) { return l.id === attr.link_id; });
+      if (!link) return false;
+      var base = Math.max(0, Math.round(Number(pag.amount_cents) || 0));
+      var pct = Number(link.commission_pct);
+      if (!isFinite(pct) || pct <= 0) return false;
+      db.referral_commissions.push({
+        id: DB.proximoId(),
+        payment_id: pag.id,
+        link_id: link.id,
+        barbershop_id: pag.barbershop_id,
+        plan_id: pag.plan_id || null,
+        base_amount_cents: base,
+        commission_pct: pct,
+        commission_cents: Math.round(base * pct / 100),
+        status: 'pendente',
+        paid_at: null,
+        paid_by: null,
+        canceled_at: null,
+        cancel_reason: null,
+        created_at: agoraISO(),
+        updated_at: agoraISO()
+      });
+      DB.salvar();
+      return true;
+    } catch (e) {
+      console.error('[indicacao] falha ao registrar comissão:', e && (e.error || e.message));
+      return false;
+    }
+  }
+
+  /* Interno: estorno/chargeback cancela a comissão correspondente,
+     inclusive se ela já tiver sido marcada como paga. */
+  function _cancelarComissaoPagamento(pag, motivo) {
+    try {
+      var paymentId = pag && typeof pag === 'object' ? pag.id : pag;
+      if (!paymentId) return false;
+      var db = _db();
+      var com = (db.referral_commissions || []).find(function(c) {
+        return c.payment_id === paymentId;
+      });
+      if (!com || com.status === 'cancelada') return false;
+      com.status = 'cancelada';
+      com.canceled_at = agoraISO();
+      com.cancel_reason = String(motivo || 'estorno').slice(0, 120);
+      com.updated_at = agoraISO();
+      DB.salvar();
+      return true;
+    } catch (e) {
+      console.error('[indicacao] falha ao cancelar comissão:', e && (e.error || e.message));
+      return false;
+    }
+  }
+
+  function _validarPercentual(v) {
+    var pct = Number(String(v == null ? '' : v).replace(',', '.'));
+    if (!isFinite(pct) || pct < 20 || pct > 30) {
+      err(400, 'O percentual de comissão deve estar entre 20% e 30%.');
+    }
+    return Math.round(pct * 100) / 100;
+  }
+
+  function saListarLinks() {
+    return (_db().referral_links || [])
+      .slice()
+      .sort(function(a, b) { return String(b.created_at).localeCompare(String(a.created_at)); })
+      .map(_linkPublico);
+  }
+
+  function saCriarLink(dados) {
+    dados = dados || {};
+    var nome = String(dados.name || '').trim();
+    if (nome.length < 2) err(400, 'Informe um nome para o link.');
+    if (nome.length > 120) err(400, 'Nome muito longo (máximo 120 caracteres).');
+    var pct = _validarPercentual(dados.commission_pct);
+    var db = _db();
+    db.referral_links = db.referral_links || [];
+    var link = {
+      id: DB.proximoId(),
+      code: _gerarCodigoLink(),
+      name: nome,
+      commission_pct: pct,
+      active: 1,
+      created_at: agoraISO(),
+      updated_at: agoraISO()
+    };
+    db.referral_links.push(link);
+    DB.salvar();
+    return _linkPublico(link);
+  }
+
+  function saEditarLink(id, dados) {
+    dados = dados || {};
+    var link = (_db().referral_links || []).find(function(l) { return l.id == id; });
+    if (!link) err(404, 'Link não encontrado.');
+    if (typeof dados.name !== 'undefined') {
+      var nome = String(dados.name || '').trim();
+      if (nome.length < 2) err(400, 'Informe um nome para o link.');
+      if (nome.length > 120) err(400, 'Nome muito longo (máximo 120 caracteres).');
+      link.name = nome;
+    }
+    if (typeof dados.commission_pct !== 'undefined') {
+      link.commission_pct = _validarPercentual(dados.commission_pct);
+    }
+    if (typeof dados.active !== 'undefined') link.active = dados.active ? 1 : 0;
+    link.updated_at = agoraISO();
+    DB.salvar();
+    return _linkPublico(link);
+  }
+
+  function saResultadosLink(id) {
+    var db = _db();
+    var link = (db.referral_links || []).find(function(l) { return l.id == id; });
+    if (!link) err(404, 'Link não encontrado.');
+
+    var visitas = (db.referral_visits || []).filter(function(v) { return v.link_id == link.id; });
+    var visitantes = {};
+    visitas.forEach(function(v) { visitantes[v.visitor_hash] = true; });
+    var atribuicoes = (db.referral_attributions || []).filter(function(a) { return a.link_id == link.id; });
+    var comissoes = (db.referral_commissions || []).filter(function(c) { return c.link_id == link.id; });
+    var usuariosPorId = _um(db.users, 'id');
+    var lojasPorId = _um(db.barbershops, 'id');
+    var planosPorId = _um(db.plans, 'id');
+
+    var resumo = {
+      visitas: visitas.length,
+      visitantes_unicos: Object.keys(visitantes).length,
+      cadastros: atribuicoes.length,
+      comissoes: comissoes.length,
+      pendentes_cents: 0,
+      pagas_cents: 0,
+      canceladas_cents: 0,
+      total_devido_cents: 0
+    };
+    comissoes.forEach(function(c) {
+      var valor = Number(c.commission_cents) || 0;
+      if (c.status === 'pendente') resumo.pendentes_cents += valor;
+      else if (c.status === 'paga') resumo.pagas_cents += valor;
+      else if (c.status === 'cancelada') resumo.canceladas_cents += valor;
+    });
+    resumo.total_devido_cents = resumo.pendentes_cents + resumo.pagas_cents;
+
+    var cadastros = atribuicoes.map(function(a) {
+      var loja = lojasPorId.get(a.barbershop_id);
+      var dono = usuariosPorId.get(a.user_id);
+      return {
+        loja_id: a.barbershop_id,
+        loja_nome: loja ? loja.name : '—',
+        dono_nome: dono ? dono.name : '—',
+        dono_email: dono ? dono.email : '',
+        primeira_visita: a.first_click_at,
+        atribuido_em: a.attributed_at
+      };
+    }).sort(function(a, b) {
+      return String(b.atribuido_em).localeCompare(String(a.atribuido_em));
+    });
+
+    var listaComissoes = comissoes.map(function(c) {
+      var loja = lojasPorId.get(c.barbershop_id);
+      var plano = c.plan_id ? planosPorId.get(c.plan_id) : null;
+      return {
+        id: c.id,
+        loja_nome: loja ? loja.name : '—',
+        plano_nome: plano ? plano.name : '—',
+        valor_base_cents: Number(c.base_amount_cents) || 0,
+        percentual: Number(c.commission_pct),
+        valor_cents: Number(c.commission_cents) || 0,
+        status: c.status,
+        pago_em: c.paid_at,
+        pago_por: c.paid_by,
+        cancelado_em: c.canceled_at,
+        motivo_cancelamento: c.cancel_reason,
+        criado_em: c.created_at
+      };
+    }).sort(function(a, b) {
+      return String(b.criado_em).localeCompare(String(a.criado_em));
+    });
+
+    return {
+      link: _linkPublico(link),
+      resumo: resumo,
+      cadastros: cadastros,
+      comissoes: listaComissoes
+    };
+  }
+
+  function saMarcarComissaoPaga(id, pagoPor) {
+    var com = (_db().referral_commissions || []).find(function(c) { return c.id == id; });
+    if (!com) err(404, 'Comissão não encontrada.');
+    if (com.status === 'cancelada') err(409, 'Comissão cancelada por estorno não pode ser paga.');
+    if (com.status === 'paga') return { id: com.id, status: com.status };
+    com.status = 'paga';
+    com.paid_at = agoraISO();
+    com.paid_by = String(pagoPor || 'super-admin').slice(0, 255);
+    com.updated_at = agoraISO();
+    DB.salvar();
+    return { id: com.id, status: com.status };
+  }
+
+  function saPagarComissoesLink(id, pagoPor) {
+    var link = (_db().referral_links || []).find(function(l) { return l.id == id; });
+    if (!link) err(404, 'Link não encontrado.');
+    var pendentes = (_db().referral_commissions || []).filter(function(c) {
+      return c.link_id == link.id && c.status === 'pendente';
+    });
+    var total = 0;
+    pendentes.forEach(function(c) {
+      c.status = 'paga';
+      c.paid_at = agoraISO();
+      c.paid_by = String(pagoPor || 'super-admin').slice(0, 255);
+      c.updated_at = agoraISO();
+      total += Number(c.commission_cents) || 0;
+    });
+    if (pendentes.length) DB.salvar();
+    return { ok: true, quantidade: pendentes.length, total_cents: total };
+  }
+
   /* Funções internas fora do roteador RPC (usadas pelo job diário do server.js) */
   window.__CC_INTERNAL = window.__CC_INTERNAL || {};
   window.__CC_INTERNAL.gerarDiariosParaData = gerarDiariosParaData;
   window.__CC_INTERNAL.gerarLembretesAmanha = gerarLembretesAmanha;
   window.__CC_INTERNAL.notificar = notificar;
+  window.__CC_INTERNAL.atribuirIndicacao = _atribuirIndicacao;
+  window.__CC_INTERNAL.registrarComissaoPagamento = _registrarComissaoPagamento;
+  window.__CC_INTERNAL.cancelarComissaoPagamento = _cancelarComissaoPagamento;
 
   /* ================= API pública ================= */
 
@@ -5213,6 +5580,9 @@ function enviarSolicitacaoLGPD(dados) {
        efetivo para cobrar price_per_employee). Não é usado pelo frontend. */
     planoEfetivo,
 
+    // indicação (chamada interna da rota pública de tracking)
+    _registrarVisitaIndicacao,
+
     // super-admin
     superAdminLogin, superAdminAuth, superAdminLogout,
     saListarLojas, saListarUsuarios, saDetalheLoja,
@@ -5222,6 +5592,8 @@ function enviarSolicitacaoLGPD(dados) {
     saListarReembolsos, saMarcarReembolsoRealizado, saOcultarReembolso,
     saListarDenuncias, saResolverDenuncia,
     saListarPlanos, saAtualizarPrecosPlano, saCriarPlano, saEditarPlano, saExcluirPlano,
-    saObterConfig, saDefinirSiteGratis, saDefinirTrial
+    saObterConfig, saDefinirSiteGratis, saDefinirTrial,
+    saListarLinks, saCriarLink, saEditarLink, saResultadosLink,
+    saMarcarComissaoPaga, saPagarComissoesLink
   };
 })();

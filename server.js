@@ -302,6 +302,8 @@ const _RPC_BLOQUEADOS = new Set([
   'saListarDenuncias', 'saResolverDenuncia',
   'saListarPlanos', 'saAtualizarPrecosPlano', 'saCriarPlano', 'saEditarPlano', 'saExcluirPlano',
   'saObterConfig', 'saDefinirSiteGratis', 'saDefinirTrial',
+  'saListarLinks', 'saCriarLink', 'saEditarLink', 'saResultadosLink',
+  'saMarcarComissaoPaga', 'saPagarComissoesLink',
   'saSituacao', 'saLogs',
   'definirModoTrial'
 ]);
@@ -597,6 +599,7 @@ function handleSuperAdmin(req, res, pathname, url) {
 
   const authHeader = req.headers['authorization'] || req.headers['x-super-admin-token'] || '';
   const token = authHeader.replace(/^Bearer\s+/i, '').trim();
+  let sessaoSa = null;
 
   function readBody() {
     return new Promise((resolve, reject) => {
@@ -611,7 +614,7 @@ function handleSuperAdmin(req, res, pathname, url) {
 
   function needAuth() {
     if (!token) { json(res, 401, { ok: false, error: 'Token ausente.' }); return false; }
-    try { API.superAdminAuth(token); }
+    try { sessaoSa = API.superAdminAuth(token); }
     catch (e) { json(res, 401, { ok: false, error: (e && e.error) || 'Não autorizado.' }); return false; }
     return true;
   }
@@ -631,6 +634,54 @@ function handleSuperAdmin(req, res, pathname, url) {
   if (rota === 'logout' && req.method === 'POST') {
     try { const r = API.superAdminLogout(token); json(res, 200, { ok: true, data: r }); }
     catch (e) { json(res, 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
+    return;
+  }
+
+  /* GET/POST /api/super-admin/links */
+  if (rota === 'links' && !idParam && req.method === 'GET') {
+    try { json(res, 200, { ok: true, data: API.saListarLinks() }); }
+    catch (e) { json(res, 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
+    return;
+  }
+  if (rota === 'links' && !idParam && req.method === 'POST') {
+    return readBody().then(dados => {
+      json(res, 201, { ok: true, data: API.saCriarLink(dados) });
+    }).catch(e => json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
+  }
+
+  /* PUT /api/super-admin/link/:id */
+  if (rota === 'link' && idParam && parts[2] === undefined && req.method === 'PUT') {
+    return readBody().then(dados => {
+      json(res, 200, { ok: true, data: API.saEditarLink(idParam, dados) });
+    }).catch(e => json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
+  }
+
+  /* GET /api/super-admin/link/:id/resultados */
+  if (rota === 'link' && idParam && parts[2] === 'resultados' && req.method === 'GET') {
+    try { json(res, 200, { ok: true, data: API.saResultadosLink(idParam) }); }
+    catch (e) { json(res, (e && e.status) || 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
+    return;
+  }
+
+  /* PUT /api/super-admin/comissao/:id — marca uma comissão como paga */
+  if (rota === 'comissao' && idParam && req.method === 'PUT') {
+    try {
+      const r = API.saMarcarComissaoPaga(idParam, sessaoSa && sessaoSa.email);
+      json(res, 200, { ok: true, data: r });
+    } catch (e) {
+      json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' });
+    }
+    return;
+  }
+
+  /* POST /api/super-admin/link/:id/comissoes/pagar — paga todas as pendentes */
+  if (rota === 'link' && idParam && parts[2] === 'comissoes' && parts[3] === 'pagar' && req.method === 'POST') {
+    try {
+      const r = API.saPagarComissoesLink(idParam, sessaoSa && sessaoSa.email);
+      json(res, 200, { ok: true, data: r });
+    } catch (e) {
+      json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' });
+    }
     return;
   }
 
@@ -950,6 +1001,42 @@ function tsAssinaturaValido(req) {
   } catch (e) { return false; }
 }
 
+/* ---------------- indicação (público) ---------------- */
+
+const _referralRate = new Map();
+const REFERRAL_RATE_MAX = 30;
+const REFERRAL_RATE_WINDOW = 60 * 1000;
+
+function handleReferralTrack(req, res) {
+  const ip = ipDoRequest(req);
+  const now = Date.now();
+  const rec = _referralRate.get(ip);
+  if (rec && now < rec.reset) {
+    rec.count++;
+    if (rec.count > REFERRAL_RATE_MAX) {
+      return json(res, 429, { ok: false, error: 'Muitas requisições.' });
+    }
+  } else {
+    _referralRate.set(ip, { count: 1, reset: now + REFERRAL_RATE_WINDOW });
+  }
+
+  let body = '';
+  req.on('data', c => {
+    body += c;
+    if (body.length > 8 * 1024) req.destroy();
+  });
+  req.on('end', () => {
+    try {
+      const dados = body ? JSON.parse(body) : {};
+      const r = API._registrarVisitaIndicacao(dados);
+      json(res, 200, { ok: true, data: r });
+    } catch (e) {
+      json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' });
+    }
+  });
+  req.on('error', () => { try { res.destroy(); } catch (e) {} });
+}
+
 function handleWebhookMercadoPago(req, res, url) {
   let corpo = '';
   let estourou = false;
@@ -1151,6 +1238,9 @@ const server = http.createServer((req, res) => {
   /* super-admin routes */
   if (pathname.indexOf('/api/super-admin/') === 0) {
     return void handleSuperAdmin(req, res, pathname, url);
+  }
+  if (req.method === 'POST' && pathname === '/api/referral/track') {
+    return void handleReferralTrack(req, res);
   }
   if (req.method === 'POST' && pathname === '/api/rpc') return handleRpc(req, res);
   if (req.method === 'POST' && pathname === '/webhooks/mercadopago') {
