@@ -690,7 +690,8 @@ p.sa-hint {
 .sa-form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; }
 .sa-form-grid .full { grid-column: 1 / -1; }
 .sa-form-group { display: flex; flex-direction: column; gap: 6px; }
-.sa-form-group label {
+.sa-form-group label,
+.sa-form-group .sa-label {
   font-size: .78rem;
   color: var(--text-muted);
   text-transform: uppercase;

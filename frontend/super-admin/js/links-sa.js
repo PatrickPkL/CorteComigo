@@ -174,12 +174,12 @@ document.addEventListener('DOMContentLoaded', function () {
     campoNome.disabled = false;
     campoPct.disabled = false;
     campoAtivo.disabled = false;
-    modal.classList.add('show');
+    modal.classList.add('show', 'modal-open');
     setTimeout(function () { campoNome.focus(); }, 30);
   }
 
   function fecharModal() {
-    modal.classList.remove('show');
+    modal.classList.remove('show', 'modal-open');
     editandoId = null;
   }
 
