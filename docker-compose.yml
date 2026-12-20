@@ -1,0 +1,15 @@
+# Redis local para desenvolvimento/testes do sprint.
+# NÃO é usado na Hostinger (hospedagem compartilhada não tem Docker).
+# Em produção use um Redis externo (REDIS_URL) ou REDIS_ENABLED=0.
+services:
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    ports:
+      - "6379:6379"
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5

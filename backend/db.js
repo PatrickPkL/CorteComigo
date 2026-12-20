@@ -31,10 +31,18 @@ window.DB = (function () {
   var _loaded = false;
   var db = null;              // working copy (memória)
   var _orig = {};             // snapshot por coleção (detecção de mudanças)
+  var _origJson = {};         // JSON do último snapshot (fast-path por coleção)
+  var _jsonPorLinha = new WeakMap(); // último JSON por objeto de linha
   var _queue = Promise.resolve();
   var _syncPendente = false;  // agrupa vários salvar() num único syncAll
+  var _syncTimer = null;      // debounce 150 ms / teto 400 ms
+  var _syncPrimeiroEm = 0;
+  var _lastSyncRev = -1;      // evita sync quando nada mudou
   var _versoes = {};          // versão por coleção (invalida índices de memória)
   var _rev = 0;               // revisão global: sobe a cada salvar() (invalida caches)
+
+  var SYNC_DEBOUNCE_MS = 150;
+  var SYNC_MAX_MS = 400;
 
   /* ---------------- helpers de data (hora local, mata DT-11) ---------------- */
 
@@ -107,20 +115,35 @@ window.DB = (function () {
   }
 
   function _scheduleSync() {
-    /* Várias chamadas a salvar() viram UM único syncAll. O diff é por estado
-       (compara com _orig), não por evento, então agrupar não perde escrita
-       nenhuma — antes cada chamada enfileirava uma varredura completa das 27
-       coleções, e há 90 call-sites de DB.salvar() no projeto. */
+    /* Debounce 150 ms com teto de 400 ms: várias chamadas a salvar()
+       viram UM único syncAll, mas nenhuma escrita fica esperando mais
+       que 400 ms. O diff é por estado (compara com _orig), então
+       agrupar não perde escrita nenhuma. */
     if (_syncPendente) return;
     _syncPendente = true;
-    _queue = _queue.then(async () => {
-      /* Libera a marca ANTES do sync: escritas que ocorrerem durante o sync
-         agendam a próxima passada, em vez de ficarem pendentes sem fila. */
-      _syncPendente = false;
-      await syncAll();
-    }).catch(e => {
+    const agora = Date.now();
+    if (!_syncPrimeiroEm) _syncPrimeiroEm = agora;
+    if (_syncTimer) clearTimeout(_syncTimer);
+    const espera = Math.max(0, Math.min(
+      SYNC_DEBOUNCE_MS,
+      SYNC_MAX_MS - (agora - _syncPrimeiroEm)));
+    _syncTimer = setTimeout(_flushSync, espera);
+  }
+
+  function _flushSync() {
+    if (_syncTimer) { clearTimeout(_syncTimer); _syncTimer = null; }
+    _syncPrimeiroEm = 0;
+    _syncPendente = false;
+    _queue = _queue.then(syncAll).catch(e => {
       console.error('[db][sync]', e && e.stack ? e.stack : e);
     });
+    return _queue;
+  }
+
+  /* Usado no graceful shutdown: força a gravação do que está pendente. */
+  function flush() {
+    if (_syncPendente) return _flushSync();
+    return _queue;
   }
 
   function _keyOf(m, row) {
@@ -139,7 +162,10 @@ window.DB = (function () {
     const upsert = [];
     for (const r of (curRows || [])) {
       const p = prevByKey.get(_keyOf(m, r));
-      if (p === undefined || JSON.stringify(p) !== JSON.stringify(r)) upsert.push(r);
+      const s = JSON.stringify(r);
+      const anterior = _jsonPorLinha.get(r);
+      if (p === undefined || anterior !== s) upsert.push(r);
+      _jsonPorLinha.set(r, s);
     }
     const removed = [];
     for (const r of (prevRows || [])) {
@@ -165,6 +191,10 @@ window.DB = (function () {
 
   async function syncAll() {
     if (!_loaded) return;
+    /* Nada mudou desde o último sync: O(1). */
+    if (_rev === _lastSyncRev) return;
+    const revNoInicio = _rev;
+
     // [FIXBug6] Uma falha em UMA coleção (ex.: violação de constraint)
     // NÃO pode abortar o lote: senão pagamentos/assinaturas/agendamentos
     // escritos no mesmo ciclo se perdem para sempre (e o restart volta
@@ -175,21 +205,26 @@ window.DB = (function () {
       const prev = _orig[m.colecao] || [];
 
       try {
-        /* O proprio diff e o detector de mudanca. A versao anterior gastava
-           stringify(prev) + stringify(cur) + um _deep da colecao inteira e
-           SO DEPOIS diffia — tres serializacoes para responder a mesma
-           pergunta que diffCol ja responde. */
+        /* Fast-path: se a coleção inteira não mudou, pula sem diff por
+           linha (a maioria das 27 coleções não muda em cada salvar()). */
+        const curJson = JSON.stringify(cur);
+        if (curJson === _origJson[m.colecao]) continue;
+
         const { upsert, removed, prevByKey } = diffCol(m, prev, cur);
         if (upsert.length || removed.length) {
           await writeCol(m, upsert, removed);
           _orig[m.colecao] = snapshotCol(m, cur, prevByKey, upsert);
+          _origJson[m.colecao] = curJson;
           _versoes[m.colecao] = (_versoes[m.colecao] || 0) + 1;
+        } else {
+          _origJson[m.colecao] = curJson;
         }
       } catch (e) {
         console.error('[db][sync] falha persistindo coleção "' + m.colecao + '":',
           (e && (e.message || e.code)) || e);
       }
     }
+    _lastSyncRev = revNoInicio;
   }
 
   /* ---------------- escrita no PostgreSQL ---------------- */
@@ -241,6 +276,7 @@ window.DB = (function () {
     // rmRows/rows já vêm do diff incremental (writeCol só escreve o que mudou)
     const removed = removedRows || [];
 
+    const CHUNK = 500;
     await asAdmin(async trx => {
       if (removed.length) {
         const pkCols = _pkCols(m.pk);
@@ -248,45 +284,45 @@ window.DB = (function () {
         // escolhe o cast do elemento para o array de pk (padrão uuid;
         // pk de texto — ex.: platform_settings.chave — sem cast)
         const elemTipo = c => (casts[c] === 'text' ? 'text' : 'uuid');
-        let sql, binds;
-        if (pkCols.length === 1) {
-          sql = `DELETE FROM "${m.tabela}" WHERE "${pkCols[0]}" = ANY(?::${elemTipo(pkCols[0])}[])`;
-          binds = [removed.map(r => String(r[pkCols[0]]))];
-        } else {
-          const tpl = pkCols.map(c => '?::' + elemTipo(c)).join(', ');
-          sql = `DELETE FROM "${m.tabela}" WHERE ("${pkCols.join('", "')}") IN (${removed.map(() => '(' + tpl + ')').join(', ')})`;
-          binds = removed.flatMap(r => pkCols.map(c => String(r[c])));
+        for (let i = 0; i < removed.length; i += CHUNK) {
+          const lote = removed.slice(i, i + CHUNK);
+          let sql, binds;
+          if (pkCols.length === 1) {
+            sql = `DELETE FROM "${m.tabela}" WHERE "${pkCols[0]}" = ANY(?::${elemTipo(pkCols[0])}[])`;
+            binds = [lote.map(r => String(r[pkCols[0]]))];
+          } else {
+            const tpl = pkCols.map(c => '?::' + elemTipo(c)).join(', ');
+            sql = `DELETE FROM "${m.tabela}" WHERE ("${pkCols.join('", "')}") IN (${lote.map(() => '(' + tpl + ')').join(', ')})`;
+            binds = lote.flatMap(r => pkCols.map(c => String(r[c])));
+          }
+          await trx.raw(sql, binds);
         }
-        await trx.raw(sql, binds);
       }
 
       if (!rows.length) return;
 
-      // monta INSERT multirow com upsert
       const cols = Object.keys(m.toPg(rows[0]));
       const conflictTarget = _pkCols(m.pk).map(c => `"${c}"`).join(', ');
-      const placeholders = rows.map((row, idx) => {
-        const rowPg = m.toPg(row);
-        const vals = cols.map(col => _val((pg_map.CASTS[m.tabela] || {})[col], rowPg[col]));
-        return '(' + vals.map(v => v.sql).join(', ') + ')';
-      }).join(', ');
-
-      const allRowBinds = [];
-      rows.forEach(row => {
-        const rowPg = m.toPg(row);
-        cols.forEach(col => {
-          const v = _val((pg_map.CASTS[m.tabela] || {})[col], rowPg[col]);
-          allRowBinds.push(...v.binds);
-        });
-      });
-
       const updateSet = cols.filter(c => !_pkCols(m.pk).includes(c))
         .map(c => `"${c}" = EXCLUDED."${c}"`).join(', ');
 
-      const sql = `INSERT INTO "${m.tabela}" ("${cols.join('", "')}")
-        VALUES ${placeholders}
-        ON CONFLICT (${conflictTarget}) DO UPDATE SET ${updateSet}`;
-      await trx.raw(sql, allRowBinds);
+      /* Chunks de 500 linhas: evita um único SQL gigante (memória/parse). */
+      for (let i = 0; i < rows.length; i += CHUNK) {
+        const lote = rows.slice(i, i + CHUNK);
+        const placeholders = [];
+        const binds = [];
+        lote.forEach(row => {
+          const rowPg = m.toPg(row);
+          const vals = cols.map(col => _val((pg_map.CASTS[m.tabela] || {})[col], rowPg[col]));
+          placeholders.push('(' + vals.map(v => v.sql).join(', ') + ')');
+          vals.forEach(v => binds.push(...v.binds));
+        });
+
+        const sql = `INSERT INTO "${m.tabela}" ("${cols.join('", "')}")
+          VALUES ${placeholders.join(', ')}
+          ON CONFLICT (${conflictTarget}) DO UPDATE SET ${updateSet}`;
+        await trx.raw(sql, binds);
+      }
     });
   }
 
@@ -323,8 +359,14 @@ window.DB = (function () {
 
     db = obj;
     _orig = {};
-    pg_map.MAP.forEach(m => { _orig[m.colecao] = _deep(db[m.colecao]); });
+    _origJson = {};
+    _jsonPorLinha = new WeakMap();
+    pg_map.MAP.forEach(m => {
+      _orig[m.colecao] = _deep(db[m.colecao]);
+      _origJson[m.colecao] = JSON.stringify(db[m.colecao]);
+    });
     _orig.favorites = [];
+    _lastSyncRev = _rev;
 
     _loaded = true;
     console.log('[db] carga ' + (Date.now() - tInicio) + 'ms (' + pg_map.MAP.length + ' tabelas)');
@@ -364,8 +406,14 @@ window.DB = (function () {
     pg_map.MAP.forEach(m => { db[m.colecao] = []; });
     db.favorites = [];
     _orig = {};
-    pg_map.MAP.forEach(m => { _orig[m.colecao] = [] });
+    _origJson = {};
+    _jsonPorLinha = new WeakMap();
+    pg_map.MAP.forEach(m => {
+      _orig[m.colecao] = [];
+      _origJson[m.colecao] = '[]';
+    });
     _orig.favorites = [];
+    _lastSyncRev = _rev;
   }
 
   /* ---------------- API pública ---------------- */
@@ -374,6 +422,8 @@ window.DB = (function () {
     init,
     _d: () => db,
     salvar,
+    flush,
+    syncAll,
     proximoId: nextId,
     reset,
     versao: colecao => (_versoes[colecao] || 0),
