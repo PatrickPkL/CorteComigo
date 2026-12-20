@@ -83,6 +83,13 @@ try {
 }
 const { API, Auth, Bot } = MODULOS_BOOT;
 
+/* Redis/cache/rate limit (fail-open) e observabilidade (Pessoa C). */
+const rateLimitMod = require('./backend/ratelimit');
+const cacheMod = require('./backend/cache');
+const redisMod = require('./backend/redis');
+let observability = null;
+try { observability = require('./observability'); } catch (e) { observability = null; }
+
 const PORTA = Number(process.env.PORT || 3000);
 const RAIZ = path.join(__dirname, 'frontend');
 
@@ -158,15 +165,21 @@ function codificacaoAceita(req) {
   return null;
 }
 
+/* Qualidade 2: ~50 KB comprime em < 1 ms (qualidade 11 custava ~94 ms de
+   CPU por resposta e congelava o event loop em pico). */
+const BROTLI_OPCOES = { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 2 } };
+const LIMIAR_COMPRESSAO = 4096;
+
 function comprimirBuffer(buf, codificacao) {
-  if (codificacao === 'br') return zlib.brotliCompressSync(buf);
+  if (codificacao === 'br') return zlib.brotliCompressSync(buf, BROTLI_OPCOES);
   return zlib.gzipSync(buf);
 }
 
 function json(res, status, obj) {
+  if (!res || res.writableEnded || res.destroyed) return;
   const corpo = Buffer.from(JSON.stringify(obj), 'utf8');
   /* Respostas pequenas não compensam o custo de comprimir. */
-  const codificacao = corpo.length >= 1024 ? codificacaoAceita(res.req) : null;
+  const codificacao = corpo.length >= LIMIAR_COMPRESSAO ? codificacaoAceita(res.req) : null;
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -189,8 +202,11 @@ function mascararEmail(e) {
 }
 
 /* ---------------- rate-limit ---------------- */
-const _rateMap = new Map();
+/* estado em Redis (backend/ratelimit.js) com fallback em memória.
+   Antes: _rateMap / _failedAuth / _failedAuthByIdent (Map local, zerava no
+   restart). Agora: rateLimit/rateLimitPeek/resetLimit (contrato Redis). */
 const RATE_WINDOW_MS = 60000;
+const RATE_JANELA_S = 60;
 const RATE_MAX = 300;
 
 /* Atrás do proxy (Render) o remoteAddress é o IP do proxy, compartilhado
@@ -214,35 +230,55 @@ function ipDoRequest(req) {
   return req.socket.remoteAddress || '0.0.0.0';
 }
 
-/* Limpa os rate/burte-force maps periodicamente: registros fora da janela
-   não voltam mais a ser consultados (_rateMap acumulava um IP por cliente
-   ao dia). Roda a cada 10 min — nunca afeta contadores de requisições
-   ativas (esses são consultados e renovados continuamente). */
-setInterval(() => {
-  const agora = Date.now();
-  for (const [ip, rec] of _rateMap) {
-    if (agora >= rec.reset) _rateMap.delete(ip);
-  }
-  for (const [k, rec] of _failedAuth) {
-    const janelaExpirada = agora >= (rec.windowStart + AUTH_FAIL_WINDOW_MS);
-    const bloqueioExpirado = agora >= rec.blockedUntil;
-    if (rec.count === 0 || (janelaExpirada && bloqueioExpirado)) _failedAuth.delete(k);
-  }
-  for (const [k, rec] of _failedAuthByIdent) {
-    if (agora >= rec.blockedUntil) _failedAuthByIdent.delete(k);
-  }
-}, 10 * 60 * 1000);
-
 /* ---------------- auth-brute-force ---------------- */
-const _failedAuth = new Map();
 const AUTH_FAIL_MAX = 5;
 const AUTH_FAIL_WINDOW_MS = 15 * 60 * 1000;
 const AUTH_BLOCK_MS = 15 * 60 * 1000;
+const AUTH_FAIL_JANELA_S = Math.ceil(AUTH_FAIL_WINDOW_MS / 1000);
 
 // [SEGURANÇA] Rate-limit por identidade (e-mail/CPF) além de IP
-const _failedAuthByIdent = new Map();
 const AUTH_FAIL_MAX_IDENT = 10;
 const AUTH_BLOCK_MS_IDENT = 30 * 60 * 1000; // 30 minutos
+const AUTH_IDENT_JANELA_S = Math.ceil(AUTH_BLOCK_MS_IDENT / 1000);
+
+function chaveFalhaIp(ip) { return 'authfail:ip:' + ip; }
+function chaveFalhaIdent(ident) { return 'authfail:ident:' + String(ident).toLowerCase().trim(); }
+
+/* Consulta (sem incrementar) se o IP/identidade está bloqueado. */
+async function bloqueadoPorFalhas(chave) {
+  const r = await rateLimitMod.rateLimitPeek({ chave, max: AUTH_FAIL_MAX, janelaSegundos: AUTH_FAIL_JANELA_S });
+  if (r.permitido) return null;
+  return Math.max(1, Math.ceil(r.resetEmMs / 1000));
+}
+
+/* Consulta o bloqueio por identidade (limite e janela próprios). */
+async function bloqueadoIdentidade(ident) {
+  const r = await rateLimitMod.rateLimitPeek({
+    chave: chaveFalhaIdent(ident),
+    max: AUTH_FAIL_MAX_IDENT,
+    janelaSegundos: AUTH_IDENT_JANELA_S
+  });
+  if (r.permitido) return null;
+  return Math.max(1, Math.ceil(r.resetEmMs / 1000));
+}
+
+/* Registra falha (incrementa) no IP e, se houver, na identidade. */
+async function registrarFalhaAuth(ip, ident) {
+  try {
+    await rateLimitMod.rateLimit({ chave: chaveFalhaIp(ip), max: AUTH_FAIL_MAX, janelaSegundos: AUTH_FAIL_JANELA_S });
+    if (ident) {
+      await rateLimitMod.rateLimit({
+        chave: chaveFalhaIdent(ident),
+        max: AUTH_FAIL_MAX_IDENT,
+        janelaSegundos: AUTH_IDENT_JANELA_S
+      });
+    }
+  } catch (e) { /* fail-open */ }
+}
+
+async function limparFalhaAuth(ip) {
+  try { await rateLimitMod.resetLimit(chaveFalhaIp(ip)); } catch (e) { /* fail-open */ }
+}
 
 /* Métodos RPC que exigem sessão válida (segunda camada de defesa) */
 const _authRequired = new Set([
@@ -284,6 +320,27 @@ const _authRequired = new Set([
   'bloquearCliente', 'desbloquearCliente', 'clienteBloqueado',
   'logout'
 ]);
+
+/* Allowlist de leitura pública cacheável (Redis + fallback em memória).
+   Só entra aqui método de leitura sem sessão; a chave inclui DB.rev(),
+   então qualquer salvar() invalida logicamente. NUNCA incluir verificarSlot,
+   webhook, pagamento ou rota autenticada. */
+const CACHE_RPC = {
+  listarLojasPublicas: 300,
+  lojaPublica: 300,
+  lojasProximas: 300,
+  paginaPublica: 300,
+  servicosDaLoja: 300,
+  profissionaisDaLoja: 300,
+  horariosDaLoja: 300,
+  servicosPublicos: 300,
+  nomeLoja: 300,
+  galeriaDaLoja: 300,
+  listarPlanos: 300,
+  reviewsDaLoja: 120,
+  slotsLivres: 30,
+  disponibilidade: 30
+};
 
 /* ---------------- RPC ---------------- */
 
@@ -395,28 +452,14 @@ function extrairIdentidade(args) {
 }
 
 function handleRpc(req, res) {
-  /* rate-limit por IP */
-  const ip = ipDoRequest(req);
-  const now = Date.now();
-  const rec = _rateMap.get(ip);
-  if (rec && now < rec.reset) {
-    rec.count++;
-    if (rec.count > RATE_MAX) {
-      const retryAfter = Math.ceil((rec.reset - now) / 1000);
-      res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(retryAfter) });
-      return res.end(JSON.stringify({ ok: false, error: 'Muitas requisições. Aguarde ' + retryAfter + 's.' }));
-    }
-  } else {
-    _rateMap.set(ip, { count: 1, reset: now + RATE_WINDOW_MS });
-  }
-
+  /* O rate-limit por IP é aplicado antes em processarRpc() (assíncrono). */
   let corpo = '';
   req.on('data', c => {
     corpo += c;
     // [SEGURANÇA] Reduzido de 2MB para 500KB — galeria envia 1 foto por chamada
     if (corpo.length > 500 * 1024) req.destroy();
   });
-  req.on('end', () => {
+  req.on('end', async () => {
     let metodo;
     let args;
     try {
@@ -453,11 +496,16 @@ function handleRpc(req, res) {
     // [SEGURANÇA] Rate-limit por identidade (e-mail/telefone/login) além do IP
     const ident = extrairIdentidade(args);
     if (ident) {
-      const identKey = 'ident:' + String(ident).toLowerCase().trim();
-      const recIdent = _failedAuthByIdent.get(identKey);
-      if (recIdent && Date.now() < recIdent.blockedUntil) {
-        return json(res, 429, { ok: false, error: 'Muitas tentativas. Aguarde ' +
-          Math.ceil((recIdent.blockedUntil - Date.now()) / 60000) + ' min.' });
+      const esperaIdent = await bloqueadoIdentidade(ident);
+      if (esperaIdent) {
+        res.writeHead(429, {
+          'Content-Type': 'application/json',
+          'Retry-After': String(esperaIdent)
+        });
+        return res.end(JSON.stringify({
+          ok: false, status: 429,
+          error: 'Muitas tentativas. Aguarde ' + Math.ceil(esperaIdent / 60) + ' min.'
+        }));
       }
     }
 
@@ -490,50 +538,40 @@ function handleRpc(req, res) {
 
     /* brute-force guard para métodos com código de 6 dígitos */
     if (_metodosComCodigo.has(metodo)) {
-      const rec = _failedAuth.get(ip);
-      if (rec && Date.now() < rec.blockedUntil) {
-        const retryAfter = Math.ceil((rec.blockedUntil - Date.now()) / 1000);
+      const retryAfter = await bloqueadoPorFalhas(chaveFalhaIp(ip));
+      if (retryAfter) {
         res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(retryAfter) });
         return res.end(JSON.stringify({ ok: false, status: 429, error: 'Muitas tentativas. Aguarde ' + retryAfter + 's.' }));
       }
     }
 
     try {
-      const dados = fn.apply(null, argList);
+      /* Cache Redis (fail-open) apenas nas leituras públicas da lista.
+         A chave inclui DB.rev(): qualquer escrita invalida logicamente.
+         NUNCA entram aqui: webhook, pagamento, rotas autenticadas, verificarSlot. */
+      let dados;
+      if (CACHE_RPC[metodo] && !_authRequired.has(metodo)) {
+        const rev = (global.DB && typeof global.DB.rev === 'function') ? global.DB.rev() : 0;
+        const chaveCache = 'rpc:' + metodo + ':' + rev + ':' + JSON.stringify(argList);
+        dados = await cacheMod.cacheWrap(chaveCache, CACHE_RPC[metodo], () => Promise.resolve(fn.apply(null, argList)));
+        if (_metodosComCodigo.has(metodo)) limparFalhaAuth(ip);
+        if (dados && typeof dados.then === 'function') dados = await dados;
+        return json(res, 200, { ok: true, data: dados === undefined ? null : dados });
+      }
+      dados = fn.apply(null, argList);
       /* função assíncrona: resolve a resposta fora daqui — sem isso,
          uma Promise rejeitada seria serializada como {} com status 200 */
       if (dados && typeof dados.then === 'function') {
         return void dados
           .then(
             valor => {
-              if (_metodosComCodigo.has(metodo)) _failedAuth.delete(ip);
+              if (_metodosComCodigo.has(metodo)) limparFalhaAuth(ip);
               json(res, 200, { ok: true, data: valor === undefined ? null : valor });
             },
-            e => {
+            async e => {
               const st = (e && e.status) || 500;
               if (_metodosComCodigo.has(metodo) && st >= 400 && st < 500) {
-                const prev = _failedAuth.get(ip) || { count: 0, blockedUntil: 0 };
-                prev.count++;
-                if (prev.count >= AUTH_FAIL_MAX) {
-                  prev.blockedUntil = Date.now() + AUTH_BLOCK_MS;
-                }
-                prev.windowStart = prev.windowStart || Date.now();
-                if (Date.now() - prev.windowStart > AUTH_FAIL_WINDOW_MS) {
-                  prev.count = 1;
-                  prev.windowStart = Date.now();
-                  prev.blockedUntil = 0;
-                }
-                _failedAuth.set(ip, prev);
-                // [SEGURANÇA] Incrementa tbm por identidade (e-mail/CPF)
-                if (ident && _metodosComCodigo.has(metodo)) {
-                  const identKey = 'ident:' + String(ident).toLowerCase().trim();
-                  const recIdent = _failedAuthByIdent.get(identKey) || { count: 0, blockedUntil: 0 };
-                  recIdent.count++;
-                  if (recIdent.count >= AUTH_FAIL_MAX_IDENT) {
-                    recIdent.blockedUntil = Date.now() + AUTH_BLOCK_MS_IDENT;
-                  }
-                  _failedAuthByIdent.set(identKey, recIdent);
-                }
+                await registrarFalhaAuth(ip, ident);
               }
               // [SEGURANÇA] Nunca logar tokens, e-mails, telefones ou payloads de request
               if (st >= 500) console.error('[rpc][ERR]', ts, 'method=' + metodo, 'ip=' + ip, 'status=' + st, 'args=[REDACTED]', e);
@@ -547,7 +585,7 @@ function handleRpc(req, res) {
             delete global.__CC_HTTP;
           });
       }
-      if (_metodosComCodigo.has(metodo)) _failedAuth.delete(ip);
+      if (_metodosComCodigo.has(metodo)) limparFalhaAuth(ip);
       const saida = json(res, 200, { ok: true, data: dados === undefined ? null : dados });
       delete global.__CC_REQUEST_TOKEN;
       delete global.__CC_HTTP;
@@ -555,28 +593,7 @@ function handleRpc(req, res) {
     } catch (e) {
       const status = (e && e.status) || 500;
       if (_metodosComCodigo.has(metodo) && status >= 400 && status < 500) {
-        const prev = _failedAuth.get(ip) || { count: 0, blockedUntil: 0 };
-        prev.count++;
-        if (prev.count >= AUTH_FAIL_MAX) {
-          prev.blockedUntil = Date.now() + AUTH_BLOCK_MS;
-        }
-        prev.windowStart = prev.windowStart || Date.now();
-        if (Date.now() - prev.windowStart > AUTH_FAIL_WINDOW_MS) {
-          prev.count = 1;
-          prev.windowStart = Date.now();
-          prev.blockedUntil = 0;
-        }
-        _failedAuth.set(ip, prev);
-        // [SEGURANÇA] Incrementa tambem por identidade (e-mail/CPF)
-        if (ident && _metodosComCodigo.has(metodo)) {
-          const identKey = 'ident:' + String(ident).toLowerCase().trim();
-          const recIdent = _failedAuthByIdent.get(identKey) || { count: 0, blockedUntil: 0 };
-          recIdent.count++;
-          if (recIdent.count >= AUTH_FAIL_MAX_IDENT) {
-            recIdent.blockedUntil = Date.now() + AUTH_BLOCK_MS_IDENT;
-          }
-          _failedAuthByIdent.set(identKey, recIdent);
-        }
+        await registrarFalhaAuth(ip, ident);
       }
       // [SEGURANÇA] Nunca logar tokens, e-mails, telefones ou payloads de request
       if (status >= 500) console.error('[rpc][ERR]', ts, 'method=' + metodo, 'ip=' + ip, 'status=' + status, 'args=[REDACTED]', e);
@@ -587,6 +604,72 @@ function handleRpc(req, res) {
       return saida;
     }
   });
+}
+
+/* ---------------- backpressure + rate-limit + timeout do /api/rpc ---------------- */
+const MAX_IN_FLIGHT = 150;
+const RPC_TIMEOUT_MS = 20000;
+let _inFlight = 0;
+
+async function processarRpc(req, res) {
+  if (_inFlight >= MAX_IN_FLIGHT) {
+    if (!res.writableEnded) {
+      res.writeHead(503, {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Retry-After': '1',
+        'Cache-Control': 'no-store'
+      });
+      res.end(JSON.stringify({ ok: false, status: 503, error: 'Servidor sobrecarregado. Tente novamente em instantes.' }));
+    }
+    return;
+  }
+
+  _inFlight++;
+  let liberado = false;
+  const liberar = () => {
+    if (liberado) return;
+    liberado = true;
+    _inFlight = Math.max(0, _inFlight - 1);
+  };
+  res.once('finish', liberar);
+  res.once('close', liberar);
+
+  const timer = setTimeout(() => {
+    if (!res.headersSent) {
+      json(res, 504, { ok: false, status: 504, error: 'Tempo limite excedido. Tente novamente.' });
+      liberar();
+    }
+  }, RPC_TIMEOUT_MS);
+  if (timer.unref) timer.unref();
+  const pararTimer = () => clearTimeout(timer);
+  res.once('finish', pararTimer);
+  res.once('close', pararTimer);
+
+  try {
+    const ip = ipDoRequest(req);
+    const rl = await rateLimitMod.rateLimit({
+      chave: 'rpc:ip:' + ip,
+      max: RATE_MAX,
+      janelaSegundos: RATE_JANELA_S
+    });
+    if (!rl.permitido) {
+      const retryAfter = Math.max(1, Math.ceil(rl.resetEmMs / 1000));
+      if (!res.writableEnded) {
+        res.writeHead(429, {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Retry-After': String(retryAfter),
+          'Cache-Control': 'no-store'
+        });
+        res.end(JSON.stringify({ ok: false, status: 429, error: 'Muitas requisições. Aguarde ' + retryAfter + 's.' }));
+      }
+      return;
+    }
+    await handleRpc(req, res);
+  } catch (e) {
+    if (!res.headersSent) {
+      json(res, 500, { ok: false, status: 500, error: 'Erro interno.' });
+    }
+  }
 }
 
 /* ---------------- super-admin routes ---------------- */
@@ -1215,7 +1298,7 @@ function servirEstatico(req, res, url) {
     };
     /* Compressão só para texto; imagens já vêm comprimidas. */
     const comprimivel = /^(text\/|application\/(json|javascript|xml))/.test(tipo) || ext === '.svg';
-    const codificacao = comprimivel ? codificacaoAceita(req) : null;
+    const codificacao = (comprimivel && dados.length >= LIMIAR_COMPRESSAO) ? codificacaoAceita(req) : null;
     let corpo = dados;
     if (codificacao) {
       corpo = comprimirBuffer(dados, codificacao);
@@ -1232,6 +1315,9 @@ function servirEstatico(req, res, url) {
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const pathname = url.pathname;
+  if (observability && typeof observability.onRequest === 'function') {
+    try { observability.onRequest(req, res); } catch (e) { /* observabilidade nunca derruba requisição */ }
+  }
 
   /* Durante o boot o servidor JÁ escuta (Hostinger exige listen() rápido).
      Antes de pronto: responde 503 "inicializando". Se o boot falhou,
@@ -1259,6 +1345,34 @@ const server = http.createServer((req, res) => {
       json(res, ok ? 200 : 503, { ok });
     })();
   }
+  if (req.method === 'GET' && pathname === '/health/redis') {
+    return void (async () => {
+      const st = redisMod.stats();
+      const ping = st.enabled ? await redisMod.healthCheck() : false;
+      json(res, 200, {
+        ok: !st.enabled || ping,
+        enabled: st.enabled,
+        ready: !!ping,
+        fallback: 'memory',
+        breakerOpen: st.breakerOpen,
+        failures: st.failures,
+        status: st.status
+      });
+    })();
+  }
+  if (req.method === 'GET' && pathname === '/metrics') {
+    if (!observability || typeof observability.renderMetrics !== 'function') {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('metrics indisponível');
+    }
+    const texto = String(observability.renderMetrics());
+    res.writeHead(200, {
+      'Content-Type': 'text/plain; version=0.0.4; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Length': Buffer.byteLength(texto)
+    });
+    return res.end(req.method === 'GET' ? texto : undefined);
+  }
   /* Identifica qual build esta no ar — a tela de login mostra isso para
      confirmar, em 1 segundo, se o redeploy realmente subiu o código novo.
      Ordem: VERSAO_BUILD (hosting nem sempre publica o .git) -> .git/HEAD
@@ -1282,7 +1396,7 @@ const server = http.createServer((req, res) => {
   if (req.method === 'POST' && pathname === '/api/referral/track') {
     return void handleReferralTrack(req, res);
   }
-  if (req.method === 'POST' && pathname === '/api/rpc') return handleRpc(req, res);
+  if (req.method === 'POST' && pathname === '/api/rpc') return void processarRpc(req, res);
   if (req.method === 'POST' && pathname === '/webhooks/mercadopago') {
     return handleWebhookMercadoPago(req, res, url);
   }
@@ -1290,6 +1404,40 @@ const server = http.createServer((req, res) => {
   res.writeHead(405);
   res.end('Método não permitido');
 });
+
+/* ---------------- graceful shutdown ---------------- */
+let _encerrando = false;
+async function encerrar(sinal) {
+  if (_encerrando) return;
+  _encerrando = true;
+  console.log('[shutdown] ' + sinal + ' recebido — encerrando...');
+  const forcar = setTimeout(() => process.exit(0), 8000);
+  if (forcar.unref) forcar.unref();
+  try {
+    await new Promise(resolve => server.close(resolve));
+    if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+  } catch (e) { /* segue */ }
+  try {
+    const bdb = require('./backend/db');
+    if (bdb && typeof bdb.flush === 'function') await bdb.flush();
+  } catch (e) { console.warn('[shutdown][db]', (e && e.message) || e); }
+  try {
+    const filas = require('./backend/queue');
+    if (filas && typeof filas.closeQueues === 'function') await filas.closeQueues();
+  } catch (e) { /* fail-open */ }
+  try {
+    const workers = require('./backend/workers');
+    if (workers && typeof workers.stopWorkers === 'function') await workers.stopWorkers();
+  } catch (e) { /* fail-open */ }
+  try { await redisMod.disconnect(); } catch (e) { /* fail-open */ }
+  try {
+    const pool = require('./backend/pool');
+    if (pool && pool.knex && typeof pool.knex.destroy === 'function') await pool.knex.destroy();
+  } catch (e) { /* fail-open */ }
+  process.exit(0);
+}
+process.on('SIGTERM', () => { encerrar('SIGTERM'); });
+process.on('SIGINT', () => { encerrar('SIGINT'); });
 
 /* Inicializa a persistência (PostgreSQL) antes de atender requisições */
 const boot = require('./backend/boot');
@@ -1436,6 +1584,13 @@ function bancoRemoto() {
      antes do flag; se ele travasse, ficava "inicializando..." para sempre.) */
   global.__CC_BOOT_READY = true;
   try { fs.writeFileSync(path.join(__dirname, 'boot-error.log'), ''); } catch (e) { /* opcional */ }
+
+  /* Workers BullMQ (opcionais): só com WORKERS_ENABLED=1 e Redis pronto.
+     Qualquer falha é logada e o HTTP continua normal (fail-open). */
+  try {
+    const workers = require('./backend/workers');
+    if (workers && typeof workers.startWorkers === 'function') workers.startWorkers();
+  } catch (e) { console.warn('[boot][workers]', (e && e.message) || e); }
 
   /* Vigia: se algo segurar o boot, registra para diagnóstico em boot-error.log */
   setInterval(() => {
