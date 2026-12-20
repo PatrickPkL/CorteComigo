@@ -1,0 +1,54 @@
+name: Smoke pós-deploy
+
+# A Hostinger faz auto-deploy a partir do push no branch monitorado (main).
+# Este workflow roda o smoke depois de cada push na main e também pode ser
+# disparado manualmente (com URL alternativa) ou a cada 6 horas.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: "URL base para o smoke (ex.: https://www.cortecomigo.shop)"
+        required: false
+        default: ""
+  schedule:
+    - cron: '17 */6 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Aguardar deploy estabilizar
+        env:
+          BASE_URL: ${{ github.event.inputs.base_url || vars.SMOKE_BASE_URL || 'https://www.cortecomigo.shop' }}
+        run: |
+          for i in $(seq 1 12); do
+            if curl -fsS --max-time 10 "$BASE_URL/health" > /dev/null; then
+              echo "app respondendo em $BASE_URL"
+              exit 0
+            fi
+            echo "tentativa $i: aguardando $BASE_URL ..."
+            sleep 10
+          done
+          echo "app não respondeu em 2 minutos"
+          exit 1
+
+      - name: Rodar smoke
+        env:
+          BASE_URL: ${{ github.event.inputs.base_url || vars.SMOKE_BASE_URL || 'https://www.cortecomigo.shop' }}
+        run: node scripts/smoke.js
