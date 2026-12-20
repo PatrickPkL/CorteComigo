@@ -101,21 +101,28 @@ window.API = (function () {
      qualquer escrita limpa o cache na hora — sem TTL longo e sem risco de
      dado velho. Nada específico de usuário/sessão entra aqui. */
   const _cacheLeitura = new Map();
-  let _cacheLeituraRev = -1;
+  const CACHE_LEITURA_MAX = 800;
   function _comCache(nome, ttlMs, fn) {
     return function () {
       const rev = DB.rev();
-      if (rev !== _cacheLeituraRev) {
-        _cacheLeitura.clear();
-        _cacheLeituraRev = rev;
-      }
       const chave = nome + '|' + JSON.stringify(Array.prototype.slice.call(arguments));
       const agora = Date.now();
       const item = _cacheLeitura.get(chave);
-      if (item && (agora - item.ts) < ttlMs) return item.valor;
+      /* Invalidação seletiva e preguiçosa: cada chave só é recalculada quando
+         consultada após DB.rev() mudar (ou TTL expirar); não varremos nem
+         limpamos o cache inteiro a cada escrita. */
+      if (item && item.rev === rev && (agora - item.ts) < ttlMs) return item.valor;
       const valor = fn.apply(this, arguments);
-      if (_cacheLeitura.size > 800) _cacheLeitura.clear();
-      _cacheLeitura.set(chave, { ts: agora, valor });
+      if (_cacheLeitura.size >= CACHE_LEITURA_MAX && !item) {
+        for (const [k, v] of _cacheLeitura) {
+          if (v.rev !== rev && (agora - v.ts) >= ttlMs) _cacheLeitura.delete(k);
+        }
+        if (_cacheLeitura.size >= CACHE_LEITURA_MAX) {
+          const primeira = _cacheLeitura.keys().next();
+          if (!primeira.done) _cacheLeitura.delete(primeira.value);
+        }
+      }
+      _cacheLeitura.set(chave, { ts: agora, rev, valor });
       return valor;
     };
   }
@@ -2114,26 +2121,71 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     return periodos;
   }
 
-  function bloqueiosDoDia(db, shopId, profId, dataISO) {
-    const prefixo = dataISO + 'T';
-    const blocks = [];
+  /* Índice do dia + memo de bloqueios invalidados por DB.rev():
+     bloqueiosDoDia(db, shopId, profId, dataISO) é chamado 2× por profissional
+     em disponibilidade() e uma vez por profissional em verificarHorarioLivre().
+     Antes cada chamada varria TODOS os agendamentos. Agora o dia é indexado
+     uma vez (casa × profissional) e cada (loja, profissional, dia) é
+     memoizado até a próxima escrita. */
+  const _agendaDiaMemo = new Map();      // "loja|dia" -> { porProf, casa }
+  const _bloqueiosMemo = new Map();      // "loja|prof|dia" -> [[ini,fim],...]
+  let _bloqueiosMemoRev = -1;
 
-    db.appointments.forEach(a => {
+  function _revBloqueios() {
+    const rev = DB.rev();
+    if (rev !== _bloqueiosMemoRev) {
+      _agendaDiaMemo.clear();
+      _bloqueiosMemo.clear();
+      _bloqueiosMemoRev = rev;
+    }
+  }
+
+  function _agendaDoDia(db, shopId, dataISO) {
+    _revBloqueios();
+    const chave = String(shopId) + '|' + dataISO;
+    const existente = _agendaDiaMemo.get(chave);
+    if (existente) return existente;
+
+    const prefixo = dataISO + 'T';
+    const porProf = new Map();
+    const casa = [];
+    (db.appointments || []).forEach(a => {
       if (a.barbershop_id != shopId) return;
-      if (!a.starts_at.startsWith(prefixo)) return;
+      if (!a.starts_at || a.starts_at.indexOf(prefixo) !== 0) return;
       if (a.status === 'cancelado' || a.status === 'nao_compareceu') return;
-      if (profId != null) {
-        if (a.professional_id != profId) return;   // conflito por profissional
-      } else if (a.professional_id != null) {
-        return;                                     // modo loja: só bloqueios "da casa"
+      const bloco = [DB.hhmmToMin(a.starts_at.slice(11)), DB.hhmmToMin(a.ends_at.slice(11))];
+      if (a.professional_id == null) {
+        casa.push(bloco);                             // bloqueio "da casa"
+      } else {
+        const k = String(a.professional_id);
+        let lista = porProf.get(k);
+        if (!lista) { lista = []; porProf.set(k, lista); }
+        lista.push(bloco);
       }
-      blocks.push([
-        DB.hhmmToMin(a.starts_at.slice(11)),
-        DB.hhmmToMin(a.ends_at.slice(11))
-      ]);
     });
 
-    db.schedule_exceptions.forEach(x => {
+    const agenda = { porProf, casa };
+    if (_agendaDiaMemo.size >= 64) _agendaDiaMemo.clear();
+    _agendaDiaMemo.set(chave, agenda);
+    return agenda;
+  }
+
+  function bloqueiosDoDia(db, shopId, profId, dataISO) {
+    _revBloqueios();
+    const chave = String(shopId) + '|' + (profId == null ? '*' : String(profId)) + '|' + dataISO;
+    const memo = _bloqueiosMemo.get(chave);
+    if (memo) return memo;
+
+    const blocks = [];
+    const agenda = _agendaDoDia(db, shopId, dataISO);
+    if (profId != null) {
+      const doProf = agenda.porProf.get(String(profId));
+      if (doProf) blocks.push(...doProf);           // conflito por profissional
+    } else {
+      blocks.push(...agenda.casa);                  // modo loja: só bloqueios "da casa"
+    }
+
+    (db.schedule_exceptions || []).forEach(x => {
       if (x.barbershop_id != shopId) return;
       if (x.professional_id != null && profId != null && x.professional_id != profId) return;
       if (profId == null && x.professional_id != null) return;
@@ -2147,6 +2199,8 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       blocks.push([bIni, bFim]);
     });
 
+    if (_bloqueiosMemo.size >= 256) _bloqueiosMemo.clear();
+    _bloqueiosMemo.set(chave, blocks);
     return blocks;
   }
 
@@ -2243,13 +2297,11 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     if (professionalId) profsAtivos = profsAtivos.filter(p => p.id == professionalId);
 
     if (profsAtivos.length === 0) {
-      /* DT-03: valida contra a LOJA mesmo sem profissionais */
+      /* DT-03: valida contra a LOJA mesmo sem profissionais — todos os
+         agendamentos ativos do dia bloqueiam (casa + qualquer profissional),
+         exatamente como verificarSlot() no modo loja. */
       const bloqueios = bloqueiosDoDia(db, shop.id, null, dateISO)
-        .concat(db.appointments
-          .filter(a => a.barbershop_id == shop.id && a.professional_id == null &&
-            a.starts_at.startsWith(dateISO + 'T') &&
-            a.status !== 'cancelado' && a.status !== 'nao_compareceu')
-          .map(a => [DB.hhmmToMin(a.starts_at.slice(11)), DB.hhmmToMin(a.ends_at.slice(11))]));
+        .concat(Array.from(_agendaDoDia(db, shop.id, dateISO).porProf.values()).flat());
       const slots = slotsLivres(periodosLoja, dur, bloqueios, slotInterval).filter(h => !passou(DB.hhmmToMin(h)));
       respostaBase.union = slots;
       respostaBase.available_slots = slots;
@@ -2267,9 +2319,11 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
         w.barbershop_id == shop.id && w.professional_id === p.id && w.day_of_week === dow);
       const periodos = (linha && linha.is_open) ? periodosDeTrabalho(linha) : [];
       if (!periodos.length) periodos.push(...periodosLoja); // fallback ao expediente da loja
-      const slots = slotsLivres(periodos, dur, bloqueiosDoDia(db, shop.id, p.id, dateISO), slotInterval)
+      /* 1 cálculo de bloqueios por profissional; slots e faixas reutilizam. */
+      const bloqueios = bloqueiosDoDia(db, shop.id, p.id, dateISO);
+      const slots = slotsLivres(periodos, dur, bloqueios, slotInterval)
         .filter(h => !passou(DB.hhmmToMin(h)));
-      const ranges = rangesLivres(periodos, dur, bloqueiosDoDia(db, shop.id, p.id, dateISO));
+      const ranges = rangesLivres(periodos, dur, bloqueios);
       respostaBase.per_professional.push({
         professional_id: p.id, professional_name: p.name, color: p.color, slots, free_ranges: ranges
       });
@@ -2667,11 +2721,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const ocupado = profId != null
       ? bloqueiosDoDia(db, shopId, profId, dateISO)
       : bloqueiosDoDia(db, shopId, null, dateISO)
-        .concat(db.appointments
-          .filter(a => a.barbershop_id == shopId && a.professional_id != null &&
-            a.starts_at.startsWith(dateISO + 'T') &&
-            a.status !== 'cancelado' && a.status !== 'nao_compareceu')
-          .map(a => [DB.hhmmToMin(a.starts_at.slice(11)), DB.hhmmToMin(a.ends_at.slice(11))]));
+        .concat(Array.from(_agendaDoDia(db, shopId, dateISO).porProf.values()).flat());
 
     const conflita = ocupado.some(([bi, bf]) => iniMin < bf && bi < iniMin + durMin);
     return conflita ? { ok: false, motivo: 'conflito' } : { ok: true };
