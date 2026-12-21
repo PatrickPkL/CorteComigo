@@ -661,7 +661,7 @@
         DB.salvar();
       }
       var Mailer;
-      try { require('./mailer'); } catch (e) { return; }
+      try { Mailer = require('./mailer'); } catch (e) { return; }
       const dono = db.users.find(u => u.id === (shop && shop.owner_id));
       if (dono && dono.email && Mailer && Mailer.enviarEmail) {
         var esc = function (s) {
@@ -669,12 +669,15 @@
             .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
             .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
         };
-        Mailer.enviarEmail({
+        var dadosEstorno = {
           to: dono.email,
           subject: 'Estorno processado — ' + (shop.name || 'seu salão'),
           html: '<h2>Estorno processado</h2><p>Olá, ' + esc(dono.name || '') + '.</p><p>' +
             esc(texto) + '</p><p>Se não reconhece esta operação, fale com o suporte.</p>'
-        }).catch(function () {});
+        };
+        require('./mailqueue').enviar('email', dadosEstorno, function() {
+          return Mailer.enviarEmail(dadosEstorno);
+        });
       }
     } catch (e) {
       console.error('[estorno] falha ao notificar dono:', e && e.message);

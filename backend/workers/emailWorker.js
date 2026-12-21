@@ -1,68 +1,58 @@
-const { Worker } = require('bullmq');
-const { redis } = require('./queue');
-const nodemailer = require('nodemailer');
+'use strict';
+/* ============================================================
+   Corte Comigo – backend/workers/emailWorker.js
+   Worker BullMQ que consome a fila 'emails' e chama o Mailer FORA do
+   request. Só inicia com CC_MAIL_QUEUE=1 + REDIS_URL (mesma regra de
+   backend/queue.js); caso contrário fica inativo.
+   ============================================================ */
 
-/* Worker de e-mail (BullMQ). Só roda com Redis disponível. O envio de
-   e-mail do boot (código de verificação, link mágico, onboarding) NÃO
-   depende deste worker: é feito direto pelo mailer.js. */
+const Mailer = require('../mailer');
 
-const transporter = nodemailer.createTransport({
-  host: process.env.SMTP_HOST,
-  port: process.env.SMTP_PORT || 587,
-  secure: process.env.SMTP_SECURE === 'true',
-  auth: {
-    user: process.env.SMTP_USER,
-    pass: process.env.SMTP_PASS,
-  },
-});
-
-const worker = new Worker('emails', async (job) => {
-  const { to, subject, html, text, template, templateData } = job.data;
-
-  let emailHtml = html;
-  let emailText = text;
-
-  if (template && templateData) {
-    emailHtml = renderTemplate(template, templateData);
-    emailText = stripHtml(emailHtml);
+function executar(tipo, dados) {
+  switch (tipo) {
+    case 'lembrete': return Mailer.enviarLembrete(dados.email, dados.contexto);
+    case 'novoAgendamento': return Mailer.enviarNovoAgendamento(dados.email, dados.contexto);
+    case 'confirmacaoAgendamento': return Mailer.enviarConfirmacaoAgendamento(dados.email, dados.contexto);
+    case 'linkMagico': return Mailer.enviarLinkMagico(dados.email, dados.token, dados.nome);
+    case 'codigoExclusao': return Mailer.enviarCodigoExclusao(dados.email, dados.code);
+    case 'boasVindas': return Mailer.enviarBoasVindas(dados);
+    case 'codigoVerificacao': return Mailer.enviarCodigoVerificacao(dados.email, dados.code);
+    case 'codigoRecuperacao': return Mailer.enviarCodigoRecuperacao(dados.email, dados.code, dados.nome);
+    case 'notificacaoReembolsoAdmin': return Mailer.enviarNotificacaoReembolsoAdmin(dados);
+    case 'email': return Mailer.enviarEmail(dados);
+    default: throw new Error('tipo de e-mail desconhecido: ' + tipo);
   }
-
-  const info = await transporter.sendMail({
-    from: process.env.EMAIL_FROM || 'noreply@cortecerto.com',
-    to,
-    subject,
-    html: emailHtml,
-    text: emailText,
-  });
-
-  return { messageId: info.messageId };
-}, {
-  connection: redis,
-  concurrency: 3,
-  limiter: {
-    max: 50,
-    duration: 60000,
-  },
-});
-
-function renderTemplate(template, data) {
-  return template.replace(/\{\{(\w+)\}\}/g, (match, key) => data[key] || '');
 }
 
-function stripHtml(html) {
-  return String(html || '').replace(/<[^>]*>/g, '').replace(/\s+/g, ' ').trim();
+let _worker = null;
+
+function iniciarEmailWorker() {
+  if (_worker) return _worker;
+  if (!(process.env.CC_MAIL_QUEUE === '1' && process.env.REDIS_URL)) return null;
+  let Worker, IORedis;
+  try {
+    ({ Worker } = require('bullmq'));
+    IORedis = require('ioredis');
+  } catch (e) {
+    console.warn('[emailWorker] desativado (dependências ausentes):', e && e.message);
+    return null;
+  }
+  try {
+    const connection = new IORedis(process.env.REDIS_URL, { maxRetriesPerRequest: null });
+    connection.on('error', (e) => console.error('[emailWorker][redis]', e.message));
+    _worker = new Worker('emails', async function (job) {
+      const d = job.data || {};
+      await executar(d.tipo, d.dados || {});
+    }, { connection: connection, concurrency: 5 });
+    _worker.on('failed', (job, err) => {
+      console.error('[emailWorker] job falhou', job && job.id, err && err.message);
+    });
+    console.log('[emailWorker] consumindo a fila de e-mails');
+  } catch (e) {
+    console.error('[emailWorker] falha ao iniciar:', e && e.message);
+    _worker = null;
+  }
+  return _worker;
 }
 
-worker.on('completed', (job) => {
-  console.log('[Email] Job enviado para:', job && job.data && job.data.to);
-});
-
-worker.on('failed', (job, err) => {
-  console.error('[Email] Job falhou:', err && err.message);
-});
-
-worker.on('error', (err) => {
-  console.error('[Email] Erro no worker:', err && err.message);
-});
-
-module.exports = worker;
+module.exports = { executar, iniciarEmailWorker };

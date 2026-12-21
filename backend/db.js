@@ -12,7 +12,18 @@
        dados sensíveis.
      - A lógica de negócio continua SÍNCRONA lendo de _d().
      - Em cada salvar() as coleções alteradas são sincronizadas de
-       volta ao PostgreSQL (upsert + delete) via fila assíncrona.
+       volta ao PostgreSQL (upsert + delete) via fila assíncrona
+       (motor em backend/sync.js).
+
+   Contrato com o motor de sync:
+     - snapshotParaSync(colecao): compara memória x _orig (Map por PK,
+       comparação campo a campo — sem stringify da coleção inteira),
+       devolve linhas JÁ CLONADAS para gravação.
+     - confirmarSync(colecao, rev, upsert, removed): avança _orig
+       SOMENTE para o que foi commitado. Alteração feita durante o
+       await da escrita continua diferente do _orig e é pega na
+       próxima passada (nunca se perde).
+     - flush()/statusSync(): delegam para sync.js.
 
    Mantém a API pública original: _d / salvar / proximoId / reset /
    helpers de data / criptografar / descriptografar.
@@ -25,14 +36,14 @@ window.DB = (function () {
   const { asAdmin } = require('./pool');
   const crypt = require('./crypt');
   const pg_map = require('./pg_map');
+  const Sync = require('./sync');
 
   const DB_VERSION = 7;
+  const YIELD_A_CADA = 2000;  // linhas entre cada pausa (setImmediate) no diff
 
   var _loaded = false;
   var db = null;              // working copy (memória)
-  var _orig = {};             // snapshot por coleção (detecção de mudanças)
-  var _queue = Promise.resolve();
-  var _syncPendente = false;  // agrupa vários salvar() num único syncAll
+  var _orig = {};             // snapshot por coleção: Map pk -> linha clonada (o que está no PG)
   var _versoes = {};          // versão por coleção (invalida índices de memória)
   var _rev = 0;               // revisão global: sobe a cada salvar() (invalida caches)
 
@@ -103,191 +114,79 @@ window.DB = (function () {
   function salvar() {
     if (!_loaded) return;
     _rev++;
-    _scheduleSync();
-  }
-
-  function _scheduleSync() {
-    /* Várias chamadas a salvar() viram UM único syncAll. O diff é por estado
-       (compara com _orig), não por evento, então agrupar não perde escrita
-       nenhuma — antes cada chamada enfileirava uma varredura completa das 27
-       coleções, e há 90 call-sites de DB.salvar() no projeto. */
-    if (_syncPendente) return;
-    _syncPendente = true;
-    _queue = _queue.then(async () => {
-      /* Libera a marca ANTES do sync: escritas que ocorrerem durante o sync
-         agendam a próxima passada, em vez de ficarem pendentes sem fila. */
-      _syncPendente = false;
-      await syncAll();
-    }).catch(e => {
-      console.error('[db][sync]', e && e.stack ? e.stack : e);
-    });
+    Sync.notify();
   }
 
   function _keyOf(m, row) {
     return _pkCols(m.pk).map(c => String(row[c] == null ? '' : row[c])).join('|');
   }
 
-  /* Diff incremental por linha: devolve as linhas a dar upsert (novas ou
-     alteradas) e as removidas, comparando a coleção em memória com o
-     snapshot _orig. Evita reescrever a tabela inteira a cada salvar(). */
-  function diffCol(m, prevRows, curRows) {
-    const prevByKey = new Map();
-    for (const r of (prevRows || [])) prevByKey.set(_keyOf(m, r), r);
-    const curByKey = new Map();
-    for (const r of (curRows || [])) curByKey.set(_keyOf(m, r), r);
-
-    const upsert = [];
-    for (const r of (curRows || [])) {
-      const p = prevByKey.get(_keyOf(m, r));
-      if (p === undefined || JSON.stringify(p) !== JSON.stringify(r)) upsert.push(r);
-    }
-    const removed = [];
-    for (const r of (prevRows || [])) {
-      if (!curByKey.has(_keyOf(m, r))) removed.push(r);
-    }
-    return { upsert, removed, prevByKey };
-  }
-
-  /* Novo snapshot de _orig: só as linhas alteradas são clonadas em profundidade.
-     As demais reaproveitam o objeto do snapshot anterior, que já é uma cópia
-     isolada de conteúdo idêntico. Equivale a _deep(cur), mas custa o que mudou
-     em vez da coleção inteira. */
-  function snapshotCol(m, curRows, prevByKey, upsert) {
-    const mudou = new Set(upsert.map(r => _keyOf(m, r)));
-    const out = new Array(curRows.length);
-    for (let i = 0; i < curRows.length; i++) {
-      const r = curRows[i];
-      const k = _keyOf(m, r);
-      out[i] = mudou.has(k) ? _deep(r) : (prevByKey.get(k) || _deep(r));
-    }
-    return out;
-  }
-
-  async function syncAll() {
-    if (!_loaded) return;
-    // [FIXBug6] Uma falha em UMA coleção (ex.: violação de constraint)
-    // NÃO pode abortar o lote: senão pagamentos/assinaturas/agendamentos
-    // escritos no mesmo ciclo se perdem para sempre (e o restart volta
-    // ao estado antigo). Cada coleção é persistida isoladamente; a que
-    // falhar fica pendente (não atualiza _orig) e retenta no próximo salvar.
-    for (const m of pg_map.MAP) {
-      const cur = db[m.colecao] || [];
-      const prev = _orig[m.colecao] || [];
-
-      try {
-        /* O proprio diff e o detector de mudanca. A versao anterior gastava
-           stringify(prev) + stringify(cur) + um _deep da colecao inteira e
-           SO DEPOIS diffia — tres serializacoes para responder a mesma
-           pergunta que diffCol ja responde. */
-        const { upsert, removed, prevByKey } = diffCol(m, prev, cur);
-        if (upsert.length || removed.length) {
-          await writeCol(m, upsert, removed);
-          _orig[m.colecao] = snapshotCol(m, cur, prevByKey, upsert);
-          _versoes[m.colecao] = (_versoes[m.colecao] || 0) + 1;
-        }
-      } catch (e) {
-        console.error('[db][sync] falha persistindo coleção "' + m.colecao + '":',
-          (e && (e.message || e.code)) || e);
-      }
-    }
-  }
-
-  /* ---------------- escrita no PostgreSQL ---------------- */
-
-  function _iso(v) {
-    if (v == null) return null;
-    const d = v instanceof Date ? v : new Date(v);
-    return isNaN(d.getTime()) ? String(v) : d.toISOString();
-  }
-
-  function _val(colType, v) {
-    if (v === null || v === undefined) return { sql: 'NULL', binds: [] };
-    switch (colType) {
-      case 'uuid': return { sql: '?::uuid', binds: [String(v)] };
-      case 'jsonb': return { sql: '?::jsonb', binds: [typeof v === 'string' ? v : JSON.stringify(v)] };
-      case 'jsonb[]': {
-        const arr = v || [];
-        if (!arr.length) return { sql: 'ARRAY[]::jsonb[]', binds: [] };
-        return {
-          sql: 'ARRAY[' + arr.map(() => '?::jsonb').join(',') + ']',
-          binds: arr.map(x => (typeof x === 'string' ? x : JSON.stringify(x)))
-        };
-      }
-      case 'text[]': return { sql: '?::text[]', binds: [v || []] };
-      case 'time': return { sql: '?::time', binds: [String(v)] };
-      case 'timestamptz': return { sql: '?::timestamptz', binds: [_iso(v)] };
-      case 'inet': return { sql: '?::inet', binds: [String(v)] };
-      case 'numeric':
-      case 'int':
-      case 'boolean':
-      default: return { sql: '?', binds: [v] };
-    }
-  }
-
-  function _pkWhere(pk, row) {
-    if (Array.isArray(pk)) {
-      return pk.map(c => `"${c}" = ?::uuid`).join(' AND ');
-    }
-    return `"${pk}" = ?::uuid`;
-  }
-  function _pkBinds(pk, row) {
-    return Array.isArray(pk) ? pk.map(c => String(row[c])) : [String(row[pk])];
-  }
   function _pkCols(pk) {
     return Array.isArray(pk) ? pk : [pk];
   }
 
-  async function writeCol(m, rows, removedRows) {
-    // rmRows/rows já vêm do diff incremental (writeCol só escreve o que mudou)
-    const removed = removedRows || [];
+  /* Comparação barata de campos: primitivos por ===; objetos (jsonb,
+     array) caem para JSON só NAQUELE campo — nunca na linha/coleção toda. */
+  function _campoIgual(x, y) {
+    if (x === y) return true;
+    if (x == null || y == null) return x == null && y == null;
+    if (typeof x !== 'object' && typeof y !== 'object') return x === y;
+    try { return JSON.stringify(x) === JSON.stringify(y); } catch (e) { return false; }
+  }
 
-    await asAdmin(async trx => {
-      if (removed.length) {
-        const pkCols = _pkCols(m.pk);
-        const casts = (pg_map.CASTS[m.tabela] || {});
-        // escolhe o cast do elemento para o array de pk (padrão uuid;
-        // pk de texto — ex.: platform_settings.chave — sem cast)
-        const elemTipo = c => (casts[c] === 'text' ? 'text' : 'uuid');
-        let sql, binds;
-        if (pkCols.length === 1) {
-          sql = `DELETE FROM "${m.tabela}" WHERE "${pkCols[0]}" = ANY(?::${elemTipo(pkCols[0])}[])`;
-          binds = [removed.map(r => String(r[pkCols[0]]))];
-        } else {
-          const tpl = pkCols.map(c => '?::' + elemTipo(c)).join(', ');
-          sql = `DELETE FROM "${m.tabela}" WHERE ("${pkCols.join('", "')}") IN (${removed.map(() => '(' + tpl + ')').join(', ')})`;
-          binds = removed.flatMap(r => pkCols.map(c => String(r[c])));
-        }
-        await trx.raw(sql, binds);
+  function _linhasIguais(a, b) {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    for (const k in a) { if (!_campoIgual(a[k], b[k])) return false; }
+    for (const k in b) { if (!(k in a) && b[k] != null) return false; }
+    return true;
+  }
+
+  /* ---------------- contrato com o motor de sync ---------------- */
+
+  /* Tira o snapshot do que precisa ser gravado, JÁ CLONADO. O diff é feito
+     contra o Map de _orig (o que está no PG) com comparação campo a campo.
+     Cede o event loop a cada YIELD_A_CADA linhas para não travar o site. */
+  async function snapshotParaSync(colecao) {
+    if (!_loaded) return null;
+    const m = pg_map.BY_COLECAO[colecao];
+    if (!m || !m.tabela) return null;
+    const cur = (db && db[colecao]) || [];
+    const origMap = _orig[colecao] || new Map();
+    const vistos = new Set();
+    const upsert = [];
+    let desdeYield = 0;
+
+    for (let i = 0; i < cur.length; i++) {
+      const r = cur[i];
+      const k = _keyOf(m, r);
+      vistos.add(k);
+      const orig = origMap.get(k);
+      if (orig === undefined || !_linhasIguais(orig, r)) upsert.push(_deep(r));
+      if (++desdeYield >= YIELD_A_CADA) {
+        desdeYield = 0;
+        await new Promise(res => setImmediate(res));
       }
+    }
 
-      if (!rows.length) return;
+    const removed = [];
+    for (const [k, orig] of origMap) {
+      if (!vistos.has(k)) removed.push(orig);
+    }
+    if (!upsert.length && !removed.length) return null;
+    return { rev: _rev, upsert, removed };
+  }
 
-      // monta INSERT multirow com upsert
-      const cols = Object.keys(m.toPg(rows[0]));
-      const conflictTarget = _pkCols(m.pk).map(c => `"${c}"`).join(', ');
-      const placeholders = rows.map((row, idx) => {
-        const rowPg = m.toPg(row);
-        const vals = cols.map(col => _val((pg_map.CASTS[m.tabela] || {})[col], rowPg[col]));
-        return '(' + vals.map(v => v.sql).join(', ') + ')';
-      }).join(', ');
-
-      const allRowBinds = [];
-      rows.forEach(row => {
-        const rowPg = m.toPg(row);
-        cols.forEach(col => {
-          const v = _val((pg_map.CASTS[m.tabela] || {})[col], rowPg[col]);
-          allRowBinds.push(...v.binds);
-        });
-      });
-
-      const updateSet = cols.filter(c => !_pkCols(m.pk).includes(c))
-        .map(c => `"${c}" = EXCLUDED."${c}"`).join(', ');
-
-      const sql = `INSERT INTO "${m.tabela}" ("${cols.join('", "')}")
-        VALUES ${placeholders}
-        ON CONFLICT (${conflictTarget}) DO UPDATE SET ${updateSet}`;
-      await trx.raw(sql, allRowBinds);
-    });
+  /* Avança _orig SOMENTE para o que foi commitado (as linhas clonadas que
+     foram enviadas ao PG). Nunca usa o estado atual da memória aqui. */
+  function confirmarSync(colecao, rev, upsert, removed) {
+    const m = pg_map.BY_COLECAO[colecao];
+    if (!m) return;
+    let map = _orig[colecao];
+    if (!map) { map = new Map(); _orig[colecao] = map; }
+    for (const r of (upsert || [])) map.set(_keyOf(m, r), r);
+    for (const r of (removed || [])) map.delete(_keyOf(m, r));
+    _versoes[colecao] = (_versoes[colecao] || 0) + 1;
   }
 
   /* ---------------- carga do PostgreSQL ---------------- */
@@ -323,10 +222,15 @@ window.DB = (function () {
 
     db = obj;
     _orig = {};
-    pg_map.MAP.forEach(m => { _orig[m.colecao] = _deep(db[m.colecao]); });
-    _orig.favorites = [];
+    pg_map.MAP.forEach(m => {
+      const map = new Map();
+      for (const r of db[m.colecao]) map.set(_keyOf(m, r), _deep(r));
+      _orig[m.colecao] = map;
+    });
+    _orig.favorites = new Map();
 
     _loaded = true;
+    Sync.reset();
     console.log('[db] carga ' + (Date.now() - tInicio) + 'ms (' + pg_map.MAP.length + ' tabelas)');
 
     /* Purga de sessões/códigos expirados NÃO segura o boot: são DELETEs que
@@ -348,6 +252,8 @@ window.DB = (function () {
   /* reset: esvazia tudo (dev/tests) */
   async function reset() {
     if (!_loaded) { await init(); }
+    /* drena o sync antes de truncar para não haver escrita concorrente */
+    try { await Sync.flush({ timeoutMs: 15000 }); } catch (e) { /* best effort */ }
     await asAdmin(async trx => {
       const tabelas = [
         'reembolsos',
@@ -364,8 +270,10 @@ window.DB = (function () {
     pg_map.MAP.forEach(m => { db[m.colecao] = []; });
     db.favorites = [];
     _orig = {};
-    pg_map.MAP.forEach(m => { _orig[m.colecao] = [] });
-    _orig.favorites = [];
+    pg_map.MAP.forEach(m => { _orig[m.colecao] = new Map(); });
+    _orig.favorites = new Map();
+    _versoes = {};
+    Sync.reset();
   }
 
   /* ---------------- API pública ---------------- */
@@ -378,6 +286,15 @@ window.DB = (function () {
     reset,
     versao: colecao => (_versoes[colecao] || 0),
     rev: () => _rev,
+    estaCarregado: () => _loaded,
+
+    /* write-through / shutdown / observabilidade */
+    flush: (opts) => Sync.flush(opts),
+    statusSync: () => Sync.status(),
+
+    /* contrato interno com backend/sync.js */
+    snapshotParaSync,
+    confirmarSync,
 
     // datas/horas
     hojeISO, addDiasISO, parseISO, diaSemana, agoraMinutos,

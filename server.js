@@ -499,6 +499,27 @@ function handleRpc(req, res) {
     }
 
     try {
+      const revAntes = (global.DB && typeof global.DB.rev === 'function') ? global.DB.rev() : null;
+      /* Write-through: se o método alterou o espelho (DB.salvar() sobe rev),
+         a resposta 200 só sai depois de DB.flush() confirmar a gravação no
+         PostgreSQL. Sem escrita no método, nada é aguardado (custo zero). */
+      const confirmarEscrita = (valor) => {
+        if (_metodosComCodigo.has(metodo)) _failedAuth.delete(ip);
+        const escreveu = revAntes !== null && global.DB.rev() !== revAntes;
+        const responderOk = () => json(res, 200, { ok: true, data: valor === undefined ? null : valor });
+        if (!escreveu) return responderOk();
+        return global.DB.flush({ timeoutMs: 5000 }).then(r => {
+          if (r && r.ok === false) {
+            console.error('[rpc][sync] escrita não persistida', ts, 'method=' + metodo,
+              'erros=' + JSON.stringify((r && r.erros) || []));
+            return json(res, 503, { ok: false, status: 503, error: 'Não foi possível salvar sua alteração com segurança. Tente novamente.' });
+          }
+          return responderOk();
+        }).catch(e => {
+          console.error('[rpc][sync] falha no flush', metodo, e && e.message);
+          return json(res, 503, { ok: false, status: 503, error: 'Não foi possível salvar sua alteração com segurança. Tente novamente.' });
+        });
+      };
       const dados = fn.apply(null, argList);
       /* função assíncrona: resolve a resposta fora daqui — sem isso,
          uma Promise rejeitada seria serializada como {} com status 200 */
@@ -506,8 +527,7 @@ function handleRpc(req, res) {
         return void dados
           .then(
             valor => {
-              if (_metodosComCodigo.has(metodo)) _failedAuth.delete(ip);
-              json(res, 200, { ok: true, data: valor === undefined ? null : valor });
+              return confirmarEscrita(valor);
             },
             e => {
               const st = (e && e.status) || 500;
@@ -548,10 +568,28 @@ function handleRpc(req, res) {
           });
       }
       if (_metodosComCodigo.has(metodo)) _failedAuth.delete(ip);
-      const saida = json(res, 200, { ok: true, data: dados === undefined ? null : dados });
-      delete global.__CC_REQUEST_TOKEN;
-      delete global.__CC_HTTP;
-      return saida;
+      const escreveuSync = revAntes !== null && global.DB.rev() !== revAntes;
+      if (!escreveuSync) {
+        const saida = json(res, 200, { ok: true, data: dados === undefined ? null : dados });
+        delete global.__CC_REQUEST_TOKEN;
+        delete global.__CC_HTTP;
+        return saida;
+      }
+      return void global.DB.flush({ timeoutMs: 5000 }).then(r => {
+        if (r && r.ok === false) {
+          console.error('[rpc][sync] escrita não persistida', ts, 'method=' + metodo,
+            'erros=' + JSON.stringify((r && r.erros) || []));
+          json(res, 503, { ok: false, status: 503, error: 'Não foi possível salvar sua alteração com segurança. Tente novamente.' });
+        } else {
+          json(res, 200, { ok: true, data: dados === undefined ? null : dados });
+        }
+      }).catch(e => {
+        console.error('[rpc][sync] falha no flush', e && e.message);
+        json(res, 503, { ok: false, status: 503, error: 'Não foi possível salvar sua alteração com segurança. Tente novamente.' });
+      }).finally(() => {
+        delete global.__CC_REQUEST_TOKEN;
+        delete global.__CC_HTTP;
+      });
     } catch (e) {
       const status = (e && e.status) || 500;
       if (_metodosComCodigo.has(metodo) && status >= 400 && status < 500) {
@@ -1232,6 +1270,10 @@ function servirEstatico(req, res, url) {
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://localhost');
   const pathname = url.pathname;
+  try {
+    const metrics = require('./backend/metrics');
+    res.on('finish', () => metrics.contarRequisicao(res.statusCode));
+  } catch (e) { /* métricas são opcionais */ }
 
   /* Durante o boot o servidor JÁ escuta (Hostinger exige listen() rápido).
      Antes de pronto: responde 503 "inicializando". Se o boot falhou,
@@ -1255,8 +1297,22 @@ const server = http.createServer((req, res) => {
         const r = await knex.raw('SELECT 1 AS ok');
         ok = !!(r && r.rows && r.rows[0] && r.rows[0].ok === 1);
       } catch (e) { ok = false; }
-      /* resposta mínima — sem versão/stack/nome de servidor */
-      json(res, ok ? 200 : 503, { ok });
+      /* resposta mínima — sem versão/stack/nome de servidor.
+         Inclui estado do sync e métricas de processo (sem dados sensíveis). */
+      const corpo = { ok };
+      try {
+        if (global.DB && typeof global.DB.statusSync === 'function') corpo.sync = global.DB.statusSync();
+      } catch (e) { /* opcional */ }
+      try {
+        const m = require('./backend/metrics').snapshot();
+        corpo.uptimeS = m.uptimeS;
+        corpo.rssMB = m.rssMB;
+        corpo.eventLoopLag = m.eventLoopLag;
+        corpo.requisicoes = m.requisicoes;
+        corpo.erros5xx = m.erros5xx;
+      } catch (e) { /* opcional */ }
+      if (corpo.sync && corpo.sync.ultimoErroEm) corpo.ok = ok;
+      json(res, ok ? 200 : 503, corpo);
     })();
   }
   /* Identifica qual build esta no ar — a tela de login mostra isso para
@@ -1290,6 +1346,37 @@ const server = http.createServer((req, res) => {
   res.writeHead(405);
   res.end('Método não permitido');
 });
+
+/* Endurecimento do servidor HTTP (uso profissional):
+   - keepAliveTimeout > headersTimeout evita 502 intermitente atrás de proxy;
+   - requestTimeout limita requisição lenta/emperrada;
+   - maxConnections limita abuso de conexões abertas. */
+server.keepAliveTimeout = Number(process.env.HTTP_KEEPALIVE_MS || 65000);
+server.headersTimeout = Number(process.env.HTTP_HEADERS_TIMEOUT_MS || 66000);
+server.requestTimeout = Number(process.env.HTTP_REQUEST_TIMEOUT_MS || 30000);
+server.maxHeadersCount = 100;
+server.maxConnections = Number(process.env.HTTP_MAX_CONNECTIONS || 1024);
+
+/* Shutdown gracioso: em SIGTERM/SIGINT (deploy, restart, Hostinger dormindo)
+   para de aceitar conexões, drena os jobs e faz DB.flush() para não perder
+   nenhuma alteração que ainda estava só na memória. */
+let _encerrando = false;
+async function encerrarServidor(sinal) {
+  if (_encerrando) return;
+  _encerrando = true;
+  console.log('[shutdown] recebido ' + sinal + ' — drenando...');
+  try { pararJobs(); } catch (e) { /* opcional */ }
+  try { server.close(); } catch (e) { /* opcional */ }
+  try {
+    if (global.DB && typeof global.DB.flush === 'function') {
+      const r = await global.DB.flush({ timeoutMs: 15000 });
+      if (r && r.ok === false) console.error('[shutdown] flush incompleto:', JSON.stringify((r && r.erros) || []));
+    }
+  } catch (e) { console.error('[shutdown] flush falhou:', (e && e.message) || e); }
+  process.exit(0);
+}
+process.on('SIGTERM', () => { encerrarServidor('SIGTERM'); });
+process.on('SIGINT', () => { encerrarServidor('SIGINT'); });
 
 /* Inicializa a persistência (PostgreSQL) antes de atender requisições */
 const boot = require('./backend/boot');
@@ -1338,6 +1425,28 @@ function bancoRemoto() {
   } catch (e) {
     return false;
   }
+}
+
+/* Agendador sequencial: o próximo ciclo só é marcado DEPOIS que o anterior
+   termina (nunca sobrepõe execuções) e para junto no shutdown. Antes era
+   setInterval: um ciclo lento empilhava execuções concorrentes e segurava
+   o event loop. */
+const _jobs = [];
+function agendarJob(nome, fn, intervaloMs) {
+  let timer = null;
+  let parado = false;
+  async function ciclo() {
+    if (parado) return;
+    try { await fn(); } catch (e) { console.error('[' + nome + '][job]', e && (e.stack || e)); }
+    if (!parado) timer = setTimeout(ciclo, intervaloMs);
+    if (timer.unref) timer.unref();
+  }
+  timer = setTimeout(ciclo, 0);
+  if (timer.unref) timer.unref();
+  _jobs.push({ nome, parar: () => { parado = true; if (timer) clearTimeout(timer); } });
+}
+function pararJobs() {
+  for (const j of _jobs) { try { j.parar(); } catch (e) { /* opcional */ } }
 }
 
 (async function iniciar() {
@@ -1463,8 +1572,7 @@ function bancoRemoto() {
         console.error('[relatorios][job]', e);
       }
     }
-    garantirRelatoriosDiarios();
-    setInterval(garantirRelatoriosDiarios, 10 * 60 * 1000);
+    agendarJob('relatorios', garantirRelatoriosDiarios, 10 * 60 * 1000);
   }
 
   /* Job de lembretes por e-mail (Gmail): envia 1 dia antes e no dia do
@@ -1483,8 +1591,7 @@ function bancoRemoto() {
         console.error('[lembretes][job]', e);
       }
     }
-    enviarLembretesAmanha();
-    setInterval(enviarLembretesAmanha, 30 * 60 * 1000);
+    agendarJob('lembretes', enviarLembretesAmanha, 30 * 60 * 1000);
   }
 
   /* Job de assinatura: ao terminar os 10 dias grátis de uma loja, marca a
@@ -1503,9 +1610,13 @@ function bancoRemoto() {
         console.error('[assinatura][job]', e);
       }
     }
-    vencerTrialsExpirados();
-    setInterval(vencerTrialsExpirados, 30 * 60 * 1000);
+    agendarJob('trials', vencerTrialsExpirados, 30 * 60 * 1000);
   }
+
+  try {
+    const ew = require('./backend/workers/emailWorker');
+    if (typeof ew.iniciarEmailWorker === 'function') ew.iniciarEmailWorker();
+  } catch (e) { console.error('[boot][emailWorker]', (e && e.message) || e); }
 
   try { Promise.resolve(Bot.start()).catch(e => console.error('[boot][bot]', (e && (e.message || e)) || e)); }
   catch (e) { console.error('[boot][bot]', (e && (e.message || e)) || e); }

@@ -10,6 +10,7 @@ window.API = (function () {
   'use strict';
 
   var Mailer = require('./mailer');
+  var MailQueue = require('./mailqueue');
   /* ================= helpers ================= */
 
   function _db() { return DB._d(); }
@@ -672,15 +673,18 @@ function lojaPublica(l, ctx) {
       var cliEmail = (cli && cli.email) || ag.client_email || '';
       var cliNome = (cli && cli.name) || ag.client_name || '';
       if (/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cliEmail)) {
-        Mailer.enviarLembrete(cliEmail, Object.assign({ nome: cliNome, isCliente: true }, dados))
-          .catch(function() {});
+        var ctxLembreteCli = Object.assign({ nome: cliNome, isCliente: true }, dados);
+        MailQueue.enviar('lembrete', { email: cliEmail, contexto: ctxLembreteCli }, function() {
+          return Mailer.enviarLembrete(cliEmail, ctxLembreteCli);
+        });
         tentouEnviar = true;
       }
       var prof = profsPorId.get(ag.professional_id);
       if (prof && prof.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(prof.email)) {
-        Mailer.enviarLembrete(prof.email, Object.assign({
-          nome: prof.name, isCliente: false
-        }, dados)).catch(function() {});
+        var ctxLembreteProf = Object.assign({ nome: prof.name, isCliente: false }, dados);
+        MailQueue.enviar('lembrete', { email: prof.email, contexto: ctxLembreteProf }, function() {
+          return Mailer.enviarLembrete(prof.email, ctxLembreteProf);
+        });
         tentouEnviar = true;
       }
       /* marca como enviado (persistido) para o job não reenviar */
@@ -2594,24 +2598,30 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       var lojaRef = (db.barbershops || []).find(function(b) { return b.id === ag.barbershop_id; });
       if (lojaRef && lojaRef.owner_email) {
         var cliRef = (db.users || []).find(function(u) { return u.id === ag.user_id; });
-        Mailer.enviarNovoAgendamento(lojaRef.owner_email, {
+        var dadosNovoAgend = {
           clienteNome: (cliRef && cliRef.name) || clientName,
           salaoNome: lojaRef.name,
           servicos: svcs.map(function(s) { return s.name; }),
           data: DB.fmtDataBR(date),
           hora: hora
-        }).catch(function() {});
+        };
+        MailQueue.enviar('novoAgendamento', { email: lojaRef.owner_email, contexto: dadosNovoAgend }, function() {
+          return Mailer.enviarNovoAgendamento(lojaRef.owner_email, dadosNovoAgend);
+        });
       }
       /* confirmar para o cliente por e-mail */
       var cliRef2 = (db.users || []).find(function(u) { return u.id === ag.user_id; });
       if (cliRef2 && cliRef2.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cliRef2.email)) {
-        Mailer.enviarConfirmacaoAgendamento(cliRef2.email, {
+        var dadosConfirmacao = {
           salaoNome: lojaRef ? lojaRef.name : 'Seu salão',
           servicos: svcs.map(function(s) { return s.name; }),
           data: DB.fmtDataBR(date),
           hora: hora,
           clienteNome: cliRef2.name
-        }).catch(function() {});
+        };
+        MailQueue.enviar('confirmacaoAgendamento', { email: cliRef2.email, contexto: dadosConfirmacao }, function() {
+          return Mailer.enviarConfirmacaoAgendamento(cliRef2.email, dadosConfirmacao);
+        });
       }
     } catch (notifErr) { /* notificação é best-effort */ }
 
@@ -4729,14 +4739,17 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
         const sub = (db.subscriptions || []).find(s => s.barbershop_id === shop.id);
         return sub && p.id === sub.plan_id;
       });
-      Mailer.enviarNotificacaoReembolsoAdmin({
+      var dadosReembolsoAdmin = {
         usuario_nome: user.name,
         loja_nome: shop.name,
         plano_nome: plano ? plano.name : '—',
         plano_valor: plano ? plano.price_monthly : 0,
         chave_pix: chave,
         motivo: motivo
-      }).catch(e => console.error('[api][reembolso] falha ao notificar admin:', e));
+      };
+      MailQueue.enviar('notificacaoReembolsoAdmin', dadosReembolsoAdmin, function() {
+        return Mailer.enviarNotificacaoReembolsoAdmin(dadosReembolsoAdmin);
+      });
     } catch (e) { console.error('[api][reembolso] mailer indisponível:', e); }
 
     return reembolsoPublico(r);
@@ -5124,7 +5137,7 @@ function enviarSolicitacaoLGPD(dados) {
           .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
           .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
       };
-      Mailer.enviarEmail({
+      var dadosLgpd = {
         to: dpoEmail,
         subject: '[LGPD] Solicitação ' + protocolo + ' — ' + tipo,
         html: '<h2>Solicitação LGPD</h2>' +
@@ -5134,7 +5147,10 @@ function enviarSolicitacaoLGPD(dados) {
               (telefone ? '<p><strong>Telefone:</strong> ' + _e(telefone) + '</p>' : '') +
               '<p><strong>Tipo:</strong> ' + _e(tipo) + '</p>' +
               '<p><strong>Descrição:</strong></p><p>' + _e(descricao).replace(/\n/g, '<br>') + '</p>'
-      }).catch(function() {});
+      };
+      MailQueue.enviar('email', dadosLgpd, function() {
+        return Mailer.enviarEmail(dadosLgpd);
+      });
     }
     return { ok: true, protocolo: protocolo, message: 'Solicitação registrada. Responderemos em até 15 dias úteis.' };
   }

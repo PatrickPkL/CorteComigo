@@ -12,6 +12,7 @@ window.Auth = (function () {
   'use strict';
 
   var Mailer = require('./mailer');
+  var MailQueue = require('./mailqueue');
   var IDX = require('./idx');
 
   /* Audit log: api.js define _auditLog e o expõe em window.API._auditLog.
@@ -420,8 +421,9 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     DB.salvar();
     console.info('[Auth] Código de verificação gerado para ' + ident + '.');
 
-    Mailer.enviarCodigoVerificacao(emailCodigo, code)
-      .catch(function(e) { console.error('[mailer] falha ao enviar código de verificação:', e); });
+    MailQueue.enviar('codigoVerificacao', { email: emailCodigo, code: code }, function() {
+      return Mailer.enviarCodigoVerificacao(emailCodigo, code);
+    }).catch(function(e) { console.error('[mailer] falha ao enviar código de verificação:', e); });
 
     /* link mágico por e-mail (se usuário tem email) */
     var emailDestino = porEmail ? ident : (dados.email || '');
@@ -456,8 +458,9 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       });
       DB.salvar();
       var nomeUser = existente ? existente.name : (dados.name || 'Usuário');
-      Mailer.enviarLinkMagico(emailDestino, token, nomeUser)
-        .catch(function(e) { console.error('[mailer] falha:', e); });
+      MailQueue.enviar('linkMagico', { email: emailDestino, token: token, nome: nomeUser }, function() {
+        return Mailer.enviarLinkMagico(emailDestino, token, nomeUser);
+      });
     }
 
     var resposta = {
@@ -535,8 +538,9 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     DB.salvar();
     console.info('[Auth] Código de recuperação gerado para ' + ident + '.');
 
-    Mailer.enviarCodigoRecuperacao(ident, code, usuario.name)
-      .catch(function(e) { console.error('[auth][recuperacao] falha:', e); });
+    MailQueue.enviar('codigoRecuperacao', { email: ident, code: code, nome: usuario.name }, function() {
+      return Mailer.enviarCodigoRecuperacao(ident, code, usuario.name);
+    }).catch(function(e) { console.error('[auth][recuperacao] falha:', e); });
 
     return { ok: true, expires_in_seconds: 600, cooldown_seconds: COOLDOWN_MS / 1000, enviado: true };
   }
@@ -635,11 +639,14 @@ function usuarioComSenhaPorIdentidade(db, ident) {
           const stTrial = (DB._d().platform_settings || []).find(s => s.chave === 'trial_10dias');
           if (!stTrial || !stTrial.valor || stTrial.valor.ativo !== false) trialDias = 10;
         } catch (e) { /* padrão: sem promessa de trial no e-mail */ }
-        Mailer.enviarBoasVindas({
+        var dadosBoasVindas = {
           email: usuario.email, nome: usuario.name,
           nomeSalao: p.salon_name || (barbearia && barbearia.name) || 'Seu salão',
           trialDias,
           shopId: barbearia && barbearia.id
+        };
+        MailQueue.enviar('boasVindas', dadosBoasVindas, function() {
+          return Mailer.enviarBoasVindas(dadosBoasVindas);
         }).catch(function(e) { console.error('[onboarding] falha:', e); });
       }
       DB.salvar();
