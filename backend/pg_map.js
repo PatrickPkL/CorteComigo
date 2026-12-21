@@ -77,6 +77,9 @@ const MAP = [
       barbershop_id: u.barbershop_id || null,
       prefs: knexJson(u.prefs || { notif_email: 'sim', notif_sms: 'não', lembrete: '30' }),
       consentimentos: knexJsonArr(u.consentimentos || []),
+      free_access: tagBool(u.free_access),
+      discount_percent: Math.max(0, Math.min(100, Number(u.discount_percent || 0))),
+      discount_updated_at: toPgDate(u.discount_updated_at),
       created_at: toPgDate(u.created_at), updated_at: toPgDate(u.updated_at) || new Date()
     }),
     toMem: (r) => ({
@@ -87,6 +90,9 @@ const MAP = [
       barbershop_id: r.barbershop_id || null,
       prefs: r.prefs || null,
       consentimentos: (r.consentimentos && r.consentimentos.length) ? r.consentimentos : [],
+      free_access: r.free_access ? 1 : 0,
+      discount_percent: r.discount_percent == null ? 0 : Number(r.discount_percent),
+      discount_updated_at: toMemDate(r.discount_updated_at, 'iso'),
       created_at: toMemDate(r.created_at, 'local')
     })
   },
