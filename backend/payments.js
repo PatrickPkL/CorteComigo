@@ -114,6 +114,8 @@
       billing_period: pag.billing_period || 30,
       installments: pag.installments || 1,
       amount_cents: pag.amount_cents,
+      discount_percent: pag.discount_percent != null ? Number(pag.discount_percent) : 0,
+      amount_original_cents: pag.amount_original_cents != null ? Number(pag.amount_original_cents) : pag.amount_cents,
       metodo: pag.metodo || 'pix',
       status: pag.status,
       provider: pag.provider,
@@ -352,6 +354,12 @@
        acontecia mesmo com o plano fora da vitrine. */
     if (plano.active === false) err400('Este plano não está disponível para contratação no momento.');
 
+    const shop = db.barbershops.find(b => b.id == shopId);
+    const dono = shop && (db.users || []).find(u => u.id === shop.owner_user_id);
+    if (dono && dono.free_access) {
+      err400('Esta conta possui acesso gratuito. Cobrança não necessária.');
+    }
+
     const mtd = String(metodo || 'pix').toLowerCase();
     if (mtd !== 'pix') err400('Método de pagamento inválido.');
 
@@ -384,7 +392,10 @@
         p.barbershop_id === shopId && p.is_active).length;
       extraFuncionarios = Math.max(0, emUso - inclusos);
     }
-    const totalCents = Math.round((basePlano + porProf * extraFuncionarios) * 100);
+    const totalBrutoCents = Math.round((basePlano + porProf * extraFuncionarios) * 100);
+    const descontoPct = dono ? Math.max(0, Math.min(100, Number(dono.discount_percent || 0))) : 0;
+    const totalCents = Math.max(0, Math.round(totalBrutoCents * (1 - (descontoPct / 100))));
+    if (totalCents <= 0) err400('O desconto desta conta deixou o valor em R$ 0,00. Use "Conta grátis" para liberar acesso sem cobrança.');
 
     /* pendente reutilizável? */
     const existente = db.payments.find(p =>
@@ -401,6 +412,8 @@
       billing_period: dias,
       installments: nParc,
       amount_cents: totalCents,
+      discount_percent: descontoPct,
+      amount_original_cents: totalBrutoCents,
       metodo: mtd,
       status: 'pending',
       provider: exigirChaveParaCobrancaReal() ? 'mercadopago' : 'demo',
@@ -841,6 +854,9 @@
     if (typeof window.API.modoGratuito === 'function' && window.API.modoGratuito()) return true;
     const db = DB._d();
     const hoje = DB.hojeISO();
+    const shop = db.barbershops.find(b => b.id == shopId);
+    const dono = shop && (db.users || []).find(u => u.id === shop.owner_user_id);
+    if (dono && dono.free_access) return true;
     const sub = db.subscriptions.find(s => s.barbershop_id == shopId);
     const plano = sub && db.plans.find(p => p.id === sub.plan_id);
     if (plano && plano.is_free) return true;

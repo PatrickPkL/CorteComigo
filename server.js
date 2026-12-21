@@ -295,7 +295,7 @@ const _RPC_BLOQUEADOS = new Set([
   'err', '_auditLog', 'processarEventoWebhook',
   'definirModoGratuito',
   'superAdminLogin', 'superAdminAuth', 'superAdminLogout',
-  'saListarLojas', 'saListarUsuarios', 'saDetalheLoja',
+  'saListarLojas', 'saListarUsuarios', 'saBuscarContaPorEmail', 'saAtualizarConta', 'saDetalheLoja',
   'saAtualizarPlano', 'saExcluirLoja', 'saDashboard', 'saRelatorios',
   'saTickets', 'saResponderTicket',
   'saListarReembolsos', 'saMarcarReembolsoRealizado', 'saOcultarReembolso',
@@ -844,6 +844,25 @@ function handleSuperAdmin(req, res, pathname, url) {
     try { const r = API.saListarUsuarios(); json(res, 200, { ok: true, data: r }); }
     catch (e) { json(res, 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
     return;
+  }
+
+  /* GET /api/super-admin/conta?email=... */
+  if (rota === 'conta' && !idParam && req.method === 'GET') {
+    try {
+      const r = API.saBuscarContaPorEmail(url.searchParams.get('email') || '');
+      json(res, 200, { ok: true, data: r });
+    } catch (e) {
+      json(res, (e && e.status) || 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' });
+    }
+    return;
+  }
+
+  /* PUT /api/super-admin/conta/:id */
+  if (rota === 'conta' && idParam && req.method === 'PUT') {
+    return readBody().then(dados => {
+      const r = API.saAtualizarConta(idParam, dados);
+      json(res, 200, { ok: true, data: r });
+    }).catch(e => json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
   }
 
   /* GET /api/super-admin/loja/:id */

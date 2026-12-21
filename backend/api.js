@@ -244,7 +244,7 @@ window.API = (function () {
       const plano = db.plans.find(p => p.id === sub.plan_id);
       if (plano) return { sub, plano };
     }
-    if (modoGratuito()) return { sub: sub || null, plano: planoGratuitoPlataforma() };
+    if (modoGratuito() || contaTemAcessoGratis(shopId)) return { sub: sub || null, plano: planoGratuitoPlataforma() };
     return { sub: sub || null, plano: null };
   }
 
@@ -306,6 +306,38 @@ window.API = (function () {
     return { site_gratis: !!ativo };
   }
 
+  function normalizarEmailConta(email) {
+    return String(email || '').trim().toLowerCase();
+  }
+
+  function descontoContaNormalizado(valor) {
+    var n = Number(valor);
+    if (!isFinite(n)) return 0;
+    return Math.max(0, Math.min(100, Math.round(n * 100) / 100));
+  }
+
+  function donoDaLoja(shopId) {
+    var db = DB._d();
+    var shop = (db.barbershops || []).find(function (b) { return b.id == shopId; });
+    if (!shop) return null;
+    return (db.users || []).find(function (u) { return u.id === shop.owner_user_id; }) || null;
+  }
+
+  function contaTemAcessoGratis(shopId) {
+    try {
+      var dono = donoDaLoja(shopId);
+      return !!(dono && dono.free_access);
+    } catch (e) { return false; }
+  }
+
+  function descontoContaDaLoja(shopId) {
+    try {
+      var dono = donoDaLoja(shopId);
+      if (!dono) return 0;
+      return descontoContaNormalizado(dono.discount_percent);
+    } catch (e) { return 0; }
+  }
+
   /* ---------- Trial "10 dias grátis" para novas contas (config global) ----------
      O super-admin liga/desliga a promoção. DESLIGADA: nenhuma assinatura nova
      entra em trial (a função deixa de existir); trials já em andamento seguem
@@ -346,7 +378,7 @@ window.API = (function () {
      (sistema de cobrança). Leituras seguem liberadas; o frontend redireciona
      para a tela de assinatura ao receber code 'assinatura_necessaria'. */
   function exigirAssinaturaAtiva(shopId) {
-    if (modoGratuito()) return;
+    if (modoGratuito() || contaTemAcessoGratis(shopId)) return;
     let liberado = false;
     try {
       liberado = typeof window.API.acessoLiberado === 'function'
@@ -820,6 +852,55 @@ function lojaPublica(l, ctx) {
         created_at: u.created_at
       };
     });
+  }
+
+  function _saResumoConta(u) {
+    var db = DB._d();
+    var lojas = (db.barbershops || []).filter(function (b) { return b.owner_user_id === u.id; }).map(function (b) {
+      var sub = (db.subscriptions || []).find(function (s) { return s.barbershop_id === b.id; }) || null;
+      var plano = sub && (db.plans || []).find(function (p) { return p.id === sub.plan_id; });
+      var liberado = false;
+      try { liberado = typeof window.API.acessoLiberado === 'function' ? window.API.acessoLiberado(b.id) : false; } catch (e) { liberado = false; }
+      return {
+        id: b.id, name: b.name, city: b.city, uf: b.uf,
+        status_assinatura: sub ? sub.status : 'nenhum',
+        plano: plano ? plano.name : 'nenhum',
+        acesso_liberado: !!liberado
+      };
+    });
+    return {
+      id: u.id, name: u.name, email: u.email, phone: u.phone, role: u.role,
+      free_access: !!u.free_access,
+      discount_percent: descontoContaNormalizado(u.discount_percent),
+      discount_updated_at: u.discount_updated_at || null,
+      created_at: u.created_at,
+      lojas: lojas
+    };
+  }
+
+  function saBuscarContaPorEmail(email) {
+    var alvo = normalizarEmailConta(email);
+    if (!alvo) err(400, 'Informe o e-mail da conta.');
+    var u = (_db().users || []).find(function (x) { return normalizarEmailConta(x.email) === alvo; });
+    if (!u) err(404, 'Conta não encontrada para este e-mail.');
+    return _saResumoConta(u);
+  }
+
+  function saAtualizarConta(userId, dados) {
+    var db = _db();
+    var u = (db.users || []).find(function (x) { return String(x.id) === String(userId); });
+    if (!u) err(404, 'Conta não encontrada.');
+    dados = dados || {};
+    if (typeof dados.free_access !== 'undefined') u.free_access = !!dados.free_access;
+    if (typeof dados.discount_percent !== 'undefined') {
+      var pct = Number(dados.discount_percent);
+      if (!isFinite(pct) || pct < 0 || pct > 100) err(400, 'Desconto deve ser um percentual entre 0 e 100.');
+      u.discount_percent = descontoContaNormalizado(pct);
+    }
+    u.discount_updated_at = agoraISO();
+    u.updated_at = agoraISO();
+    DB.salvar();
+    return _saResumoConta(u);
   }
 
   function saDetalheLoja(shopId) {
@@ -3912,18 +3993,20 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     } : null;
   }
 
-  function assinaturaPublica(sub) {
+  function assinaturaPublica(sub, shopIdFallback) {
     const db = DB._d();
     const hoje = DB.hojeISO();
     const plano = db.plans.find(p => p.id === (sub && sub.plan_id));
+    const shopId = (sub && sub.barbershop_id) || shopIdFallback || null;
     let liberado = false;
     try {
-      liberado = sub && typeof window.API.acessoLiberado === 'function'
-        ? window.API.acessoLiberado(sub.barbershop_id)
+      liberado = shopId && typeof window.API.acessoLiberado === 'function'
+        ? window.API.acessoLiberado(shopId)
         : false;
     } catch (e) { liberado = false; }
+    const contaGratis = !!(shopId && contaTemAcessoGratis(shopId));
     const efetivo = (liberado && plano) ? plano
-      : (modoGratuito() ? planoGratuitoPlataforma() : (planoFree() || null));
+      : ((modoGratuito() || contaGratis) ? planoGratuitoPlataforma() : (planoFree() || null));
     return {
       id: sub ? sub.id : null,
       plan: bonusPlano(plano),
@@ -3945,7 +4028,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     /* Sem plano gratuito: loja sem assinatura fica com plano_efetivo
        nulo até assinar (trial, PIX ou trocarPlano criam a assinatura). */
     const sub = DB._d().subscriptions.find(s => s.barbershop_id === shop.id);
-    return assinaturaPublica(sub || null);
+    return assinaturaPublica(sub || null, shop.id);
   }
 
   /**
@@ -5659,7 +5742,7 @@ function enviarSolicitacaoLGPD(dados) {
 
     // super-admin
     superAdminLogin, superAdminAuth, superAdminLogout,
-    saListarLojas, saListarUsuarios, saDetalheLoja,
+    saListarLojas, saListarUsuarios, saBuscarContaPorEmail, saAtualizarConta, saDetalheLoja,
     saAtualizarPlano, saExcluirLoja, saDashboard, saRelatorios,
     saSituacao, saLogs,
     saTickets, saResponderTicket,
