@@ -101,20 +101,43 @@ window.API = (function () {
      qualquer escrita limpa o cache na hora — sem TTL longo e sem risco de
      dado velho. Nada específico de usuário/sessão entra aqui. */
   const _cacheLeitura = new Map();
-  let _cacheLeituraRev = -1;
-  function _comCache(nome, ttlMs, fn) {
+  const _cacheVersaoGrupo = Object.create(null);
+  let _cacheUltRevVista = -1;
+  let _cacheDirty = { publico: false, disp: false };
+  function _bumpCache(grupo) {
+    _cacheDirty[grupo] = true;
+  }
+  function _bumpCachePublico() { _bumpCache('publico'); }
+  function _bumpCacheDisp() { _bumpCache('disp'); }
+  function _bumpCacheAll() { _bumpCachePublico(); _bumpCacheDisp(); }
+  function _aplicarBumpsPendentes() {
+    const sujoPublico = _cacheDirty.publico;
+    const sujoDisp = _cacheDirty.disp;
+    // se rev mudou mas ninguem marcou, invalida tudo (fallback seguro)
+    if (!sujoPublico && !sujoDisp) { _cacheDirty.publico = true; _cacheDirty.disp = true; }
+    if (_cacheDirty.publico) { _cacheVersaoGrupo.publico = (_cacheVersaoGrupo.publico || 0) + 1; _cacheDirty.publico = false; }
+    if (_cacheDirty.disp) { _cacheVersaoGrupo.disp = (_cacheVersaoGrupo.disp || 0) + 1; _cacheDirty.disp = false; }
+  }
+  function _comCache(nome, ttlMs, fn, grupo) {
+    const g = grupo || 'publico';
     return function () {
       const rev = DB.rev();
-      if (rev !== _cacheLeituraRev) {
-        _cacheLeitura.clear();
-        _cacheLeituraRev = rev;
+      if (rev !== _cacheUltRevVista) {
+        _aplicarBumpsPendentes();
+        _cacheUltRevVista = rev;
       }
-      const chave = nome + '|' + JSON.stringify(Array.prototype.slice.call(arguments));
+      const gv = _cacheVersaoGrupo[g] || 0;
+      const chave = g + '|' + nome + '|' + gv + '|' + JSON.stringify(Array.prototype.slice.call(arguments));
       const agora = Date.now();
       const item = _cacheLeitura.get(chave);
       if (item && (agora - item.ts) < ttlMs) return item.valor;
       const valor = fn.apply(this, arguments);
-      if (_cacheLeitura.size > 800) _cacheLeitura.clear();
+      if (_cacheLeitura.size > 1500) {
+        for (const k of Array.from(_cacheLeitura.keys())) {
+          if (k.indexOf(g + '|') === 0) { _cacheLeitura.delete(k); if (_cacheLeitura.size <= 1200) break; }
+        }
+        if (_cacheLeitura.size > 1500) _cacheLeitura.clear();
+      }
       _cacheLeitura.set(chave, { ts: agora, valor });
       return valor;
     };
@@ -518,6 +541,7 @@ function lojaPublica(l, ctx) {
   }
 
   function atualizarLoja(patch) {
+    _bumpCacheAll();
     const { shop } = exigirDono();
     if (patch.slot_interval_min !== undefined && patch.slot_interval_min !== null) {
       const v = clampInt(patch.slot_interval_min, 5, 180, 15);
@@ -551,6 +575,7 @@ function lojaPublica(l, ctx) {
 
   /** Cascata completa (RF-010/RF-016). */
   function deletarLojaCascade(shop) {
+    _bumpCacheAll();
     if (!shop) return;
     const db = DB._d();
     const id = shop.id;
@@ -1341,6 +1366,7 @@ function lojaPublica(l, ctx) {
   }
 
   function criarServico(dados) {
+    _bumpCachePublico();
     const { shop } = exigirDono();
     exigirFuncionalidade(shop.id, 'servicos', 'Gerenciar serviços');
     validarServico(dados, false);
@@ -1363,6 +1389,7 @@ function lojaPublica(l, ctx) {
   }
 
   function atualizarServico(id, patch) {
+    _bumpCachePublico();
     const { shop } = exigirDono();
     exigirFuncionalidade(shop.id, 'servicos', 'Editar serviços');
     const svc = DB._d().services.find(s => s.id == id && s.barbershop_id === shop.id);
@@ -1378,6 +1405,7 @@ function lojaPublica(l, ctx) {
   }
 
   function excluirServico(id) {
+    _bumpCachePublico();
     const { shop } = exigirDono();
     const db = DB._d();
     const svc = db.services.find(s => s.id == id && s.barbershop_id === shop.id);
@@ -1449,6 +1477,7 @@ function lojaPublica(l, ctx) {
   }
 
   function gravarHorariosProfissional(shopId, profId, inicio, fim, lunchStart, lunchEnd) {
+    _bumpCacheDisp(); _bumpCachePublico();
     _validarExpediente(inicio, fim, lunchStart, lunchEnd);
     const db = DB._d();
     const diasLoja = db.working_hours.filter(w => w.barbershop_id == shopId && w.professional_id == null);
@@ -1509,6 +1538,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
   }
 
   function criarProfissional(dados) {
+    _bumpCachePublico(); _bumpCacheDisp();
     const { shop } = exigirDono();
     exigirFuncionalidade(shop.id, 'profissionais', 'Criar profissionais');
     const db = DB._d();
@@ -2015,6 +2045,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
   }
 
   function atualizarProfissional(id, patch) {
+    _bumpCachePublico(); _bumpCacheDisp();
     const { shop } = exigirDono();
     exigirFuncionalidade(shop.id, 'profissionais', 'Editar profissionais');
     const db = DB._d();
@@ -2065,6 +2096,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
 
   /** Soft-delete preferível (UC-09.4): is_active = 0. */
   function desativarProfissional(id) {
+    _bumpCachePublico(); _bumpCacheDisp();
     return atualizarProfissional(id, { is_active: false });
   }
 
@@ -2078,6 +2110,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
 
   /** Upsert POR DIA da loja (preserva horários dos profissionais — DT-09). */
   function salvarHorariosLoja(dias) {
+    _bumpCacheDisp(); _bumpCachePublico();
     const { shop } = exigirDono();
     exigirFuncionalidade(shop.id, 'horarios', 'Editar horários de funcionamento');
     const db = DB._d();
@@ -2146,6 +2179,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
   }
 
   function criarExcecao(dados) {
+    _bumpCacheDisp(); _bumpCachePublico();
     const { shop } = exigirDono();
     exigirFuncionalidade(shop.id, 'horarios', 'Criar folgas');
     if (!dados.starts_at) err(400, 'Informe a data inicial da folga.');
@@ -2166,6 +2200,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
   }
 
   function excluirExcecao(id) {
+    _bumpCacheDisp(); _bumpCachePublico();
     const { shop } = exigirDono();
     exigirFuncionalidade(shop.id, 'horarios', 'Excluir folgas');
     const db = DB._d();
@@ -2195,39 +2230,77 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     return periodos;
   }
 
-  function bloqueiosDoDia(db, shopId, profId, dataISO) {
+  function _indiceBloqueiosDia(db, shopId, dataISO, memo) {
+    const diaKey = String(shopId) + '|@|' + dataISO;
+    let idx = memo.map.get(diaKey);
+    if (idx) return idx;
+    idx = { porProf: new Map(), lojaAppts: [], excecoesGerais: [] };
     const prefixo = dataISO + 'T';
-    const blocks = [];
-
-    db.appointments.forEach(a => {
-      if (a.barbershop_id != shopId) return;
-      if (!a.starts_at.startsWith(prefixo)) return;
-      if (a.status === 'cancelado' || a.status === 'nao_compareceu') return;
-      if (profId != null) {
-        if (a.professional_id != profId) return;   // conflito por profissional
-      } else if (a.professional_id != null) {
-        return;                                     // modo loja: só bloqueios "da casa"
-      }
-      blocks.push([
-        DB.hhmmToMin(a.starts_at.slice(11)),
-        DB.hhmmToMin(a.ends_at.slice(11))
-      ]);
-    });
-
-    db.schedule_exceptions.forEach(x => {
-      if (x.barbershop_id != shopId) return;
-      if (x.professional_id != null && profId != null && x.professional_id != profId) return;
-      if (profId == null && x.professional_id != null) return;
+    const appts = db.appointments || [];
+    for (let i = 0; i < appts.length; i++) {
+      const a = appts[i];
+      if (a.barbershop_id != shopId) continue;
+      const st = a.starts_at;
+      if (!st || st.slice(0, 10) !== dataISO) continue;
+      const status = a.status;
+      if (status === 'cancelado' || status === 'nao_compareceu') continue;
+      const b = [DB.hhmmToMin(st.slice(11, 16)), DB.hhmmToMin(String(a.ends_at).slice(11, 16))];
+      const pid = a.professional_id;
+      if (pid == null) { idx.lojaAppts.push(b); continue; }
+      const pk = String(pid);
+      let arr = idx.porProf.get(pk);
+      if (!arr) { arr = []; idx.porProf.set(pk, arr); }
+      arr.push(b);
+    }
+    const exs = db.schedule_exceptions || [];
+    for (let i = 0; i < exs.length; i++) {
+      const x = exs[i];
+      if (x.barbershop_id != shopId) continue;
       const xIni = String(x.starts_at).slice(0, 10);
+      if (dataISO < xIni) continue;
       const xFim = x.ends_at ? String(x.ends_at).slice(0, 10) : null;
-      if (dataISO < xIni) return;
-      if (xFim && dataISO > xFim) return;
-      if (!xFim && dataISO > xIni) { blocks.push([0, 24 * 60]); return; } // folga sem fim
-      const bIni = xIni === dataISO ? (DB.hhmmToMin(String(x.starts_at).slice(11)) || 0) : 0;
-      const bFim = xFim === dataISO ? (DB.hhmmToMin(String(x.ends_at).slice(11)) ?? 24 * 60) : 24 * 60;
-      blocks.push([bIni, bFim]);
-    });
+      if (xFim && dataISO > xFim) continue;
+      let bIni = 0, bFim = 24 * 60;
+      if (!xFim && dataISO > xIni) { bIni = 0; bFim = 24 * 60; }
+      else {
+        bIni = xIni === dataISO ? (DB.hhmmToMin(String(x.starts_at).slice(11, 16)) || 0) : 0;
+        bFim = xFim === dataISO ? (DB.hhmmToMin(String(x.ends_at).slice(11, 16)) ?? 24 * 60) : 24 * 60;
+      }
+      const b = [bIni, bFim];
+      const pid = x.professional_id;
+      if (pid == null) {
+        idx.excecoesGerais.push(b);
+      } else {
+        const pk = String(pid);
+        let arr = idx.porProf.get(pk);
+        if (!arr) { arr = []; idx.porProf.set(pk, arr); }
+        arr.push(b);
+      }
+    }
+    memo.map.set(diaKey, idx);
+    return idx;
+  }
 
+  function bloqueiosDoDia(db, shopId, profId, dataISO, _memo) {
+    const rev = DB.rev();
+    const memo = _memo || bloqueiosDoDia._memo || (bloqueiosDoDia._memo = { rev: -1, map: new Map() });
+    if (!memo.map) { memo.map = new Map(); memo.rev = -1; }
+    if (memo.rev !== rev) { memo.map.clear(); memo.rev = rev; }
+    const k = String(shopId) + '|' + (profId == null ? '*' : String(profId)) + '|' + dataISO;
+    const hit = memo.map.get(k);
+    if (hit) return hit;
+
+    const idx = _indiceBloqueiosDia(db, shopId, dataISO, memo);
+    let blocks;
+    if (profId == null) {
+      // modo loja: so bloqueios "da casa" (appts sem prof + excecoes gerais)
+      blocks = idx.lojaAppts.concat(idx.excecoesGerais);
+    } else {
+      // modo prof: appts do prof + excecoes do prof + excecoes gerais da loja
+      const proprios = idx.porProf.get(String(profId)) || [];
+      blocks = (idx.excecoesGerais.length ? proprios.concat(idx.excecoesGerais) : proprios.slice());
+    }
+    memo.map.set(k, blocks);
     return blocks;
   }
 
@@ -2343,14 +2416,16 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
 
     const uniaoSet = new Set();
     const todasRanges = [];
+    const memoBloq = { rev: DB.rev(), map: new Map() };
     profsAtivos.forEach(p => {
       const linha = db.working_hours.find(w =>
         w.barbershop_id == shop.id && w.professional_id === p.id && w.day_of_week === dow);
       const periodos = (linha && linha.is_open) ? periodosDeTrabalho(linha) : [];
       if (!periodos.length) periodos.push(...periodosLoja); // fallback ao expediente da loja
-      const slots = slotsLivres(periodos, dur, bloqueiosDoDia(db, shop.id, p.id, dateISO), slotInterval)
+      const bloqueios = bloqueiosDoDia(db, shop.id, p.id, dateISO, memoBloq);
+      const slots = slotsLivres(periodos, dur, bloqueios, slotInterval)
         .filter(h => !passou(DB.hhmmToMin(h)));
-      const ranges = rangesLivres(periodos, dur, bloqueiosDoDia(db, shop.id, p.id, dateISO));
+      const ranges = rangesLivres(periodos, dur, bloqueios);
       respostaBase.per_professional.push({
         professional_id: p.id, professional_name: p.name, color: p.color, slots, free_ranges: ranges
       });
@@ -2527,6 +2602,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
    * recebe 401. No painel, staff agenda para clientes cadastrados.
    */
   function criarAgendamento(payload) {
+    _bumpCacheDisp();
     const db = DB._d();
     const user = Auth.usuarioAtual();
     if (!user) err(401, 'Faça login para agendar.');
@@ -2799,6 +2875,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
    * de conflito (DT-07) + métricas do cliente ao concluir (RF-042).
    */
   function atualizarAgendamento(id, patch) {
+    _bumpCacheDisp();
     const user = sessao();
     const db = DB._d();
     const ag = db.appointments.find(a => a.id == id);
@@ -2920,6 +2997,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
   }
 
   function excluirAgendamento(id) {
+    _bumpCacheDisp();
     const { shop } = exigirDono();
     exigirFuncionalidade(shop.id, 'agendar', 'Excluir agendamentos');
     const db = DB._d();
@@ -3722,6 +3800,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
   }
 
   function criarReview(shopId, dados) {
+    _bumpCachePublico();
     const user = sessao(); // POST autenticado (corrige DT-08)
     const nota = parseInt(dados.rating, 10);
     if (!Number.isInteger(nota) || nota < 1 || nota > 5) {
@@ -5618,7 +5697,7 @@ function enviarSolicitacaoLGPD(dados) {
   galeriaDaLoja = _comCache('galeriaDaLoja', 60000, galeriaDaLoja);
   reviewsDaLoja = _comCache('reviewsDaLoja', 60000, reviewsDaLoja);
   /* disponibilidade muda com o relógio e com novos agendamentos: TTL curto. */
-  disponibilidade = _comCache('disponibilidade', 15000, disponibilidade);
+  disponibilidade = _comCache('disponibilidade', 15000, disponibilidade, 'disp');
 
   /* ================= API pública ================= */
 

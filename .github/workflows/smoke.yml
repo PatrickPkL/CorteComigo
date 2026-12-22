@@ -1,0 +1,28 @@
+name: Smoke pos-deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: 'Base URL (ex: https://app.exemplo.com)'
+        required: true
+        type: string
+  workflow_call:
+    inputs:
+      base_url:
+        required: true
+        type: string
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Run smoke
+        env:
+          BASE_URL: ${{ inputs.base_url }}
+        run: node scripts/smoke.js
