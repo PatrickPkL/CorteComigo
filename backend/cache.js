@@ -1,6 +1,6 @@
 'use strict';
 /* ============================================================
-   Corte Comigo – backend/cache.js (STUB D1)
+   Corte Comigo – backend/cache.js (REAL A4)
    Cache com prefixo cc:v1:. Fallback em memória quando Redis off.
    ============================================================ */
 

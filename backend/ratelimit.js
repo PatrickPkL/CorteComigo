@@ -1,8 +1,9 @@
 'use strict';
 /* ============================================================
-   Corte Comigo – backend/ratelimit.js (STUB D1)
+   Corte Comigo – backend/ratelimit.js (REAL A5)
    Rate limit: { permitido, restante, resetEmMs }.
-   Fallback em memória quando Redis off/erro (nunca lança).
+   Script Lua atômico quando Redis disponível; fallback em memória
+   quando Redis off/erro (nunca lança).
    ============================================================ */
 
 const redis = require('./redis');
