@@ -30,6 +30,17 @@
   const DB = window.DB;
   const Auth = window.Auth;
 
+  /* Idempotência de webhook: mesmo mpId processado 2x dentro do TTL
+     não executa a lógica duas vezes (jobId determinístico = id do evento). */
+  var _webhookProcessados = new Map(); // mpId -> timestamp
+  const _WEBHOOK_IDEMPOTENCIA_TTL_MS = 5 * 60 * 1000; // 5 min
+  function _limparWebhookAntigos() {
+    const agora = Date.now();
+    for (const [k, v] of _webhookProcessados) {
+      if (agora - v > _WEBHOOK_IDEMPOTENCIA_TTL_MS) _webhookProcessados.delete(k);
+    }
+  }
+
   const URL_API = 'https://api.mercadopago.com';
   const EXPIRA_EM_SEG = 3600; // QR Code PIX válido por 1h
 
@@ -784,6 +795,12 @@
       return { ignored: true, event: tipo || acao };
     }
     if (!mpId) return { ignored: true, motivo: 'sem_payment_id' };
+    /* Idempotência: mesmo evento (jobId = mpId) processado recentemente
+       é ignorado — não executa a lógica duas vezes. */
+    _limparWebhookAntigos();
+    if (_webhookProcessados.has(mpId)) {
+      return { ignored: true, motivo: 'duplicado' };
+    }
 
     const det = await consultarMercadoPago(mpId);
     const db = DB._d();
@@ -812,6 +829,7 @@
         }
       }
       const mudou = aplicarPagamento(pag);
+      _webhookProcessados.set(mpId, Date.now());
       return { ok: true, payment_db_id: pag.id, applied: mudou };
     }
     if (situacao === 'REFUNDED') {
@@ -830,6 +848,7 @@
         }
         recalcularPeriodoAposEstorno(pag.barbershop_id);
       }
+      _webhookProcessados.set(mpId, Date.now());
       return { ok: true, payment_db_id: pag.id, refunded: true };
     }
     if (situacao === 'CANCELLED') {
@@ -837,6 +856,7 @@
         pag.status = 'cancelled';
         DB.salvar();
       }
+      _webhookProcessados.set(mpId, Date.now());
       return { ok: true, payment_db_id: pag.id, cancelled: true };
     }
     return { ignored: true, motivo: 'status_' + ((det && det.status) || 'desconhecido') };

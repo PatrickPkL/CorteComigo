@@ -4,9 +4,11 @@
    Worker BullMQ que consome a fila 'emails' e chama o Mailer FORA do
    request. Só inicia com CC_MAIL_QUEUE=1 + REDIS_URL (mesma regra de
    backend/queue.js); caso contrário fica inativo.
+   Usa o cliente Redis único de backend/redis.js (conexão unificada).
    ============================================================ */
 
 const Mailer = require('../mailer');
+const redis = require('../redis');
 
 function executar(tipo, dados) {
   switch (tipo) {
@@ -28,22 +30,21 @@ let _worker = null;
 
 function iniciarEmailWorker() {
   if (_worker) return _worker;
-  if (!(process.env.CC_MAIL_QUEUE === '1' && process.env.REDIS_URL)) return null;
-  let Worker, IORedis;
+  if (!(process.env.CC_MAIL_QUEUE === '1' && process.env.REDIS_URL && process.env.REDIS_ENABLED !== '0')) return null;
+  let Worker;
   try {
     ({ Worker } = require('bullmq'));
-    IORedis = require('ioredis');
   } catch (e) {
     console.warn('[emailWorker] desativado (dependências ausentes):', e && e.message);
     return null;
   }
   try {
-    const connection = new IORedis(process.env.REDIS_URL, { maxRetriesPerRequest: null });
-    connection.on('error', (e) => console.error('[emailWorker][redis]', e.message));
+    const cli = redis.getRedis();
+    if (!cli) return null;
     _worker = new Worker('emails', async function (job) {
       const d = job.data || {};
       await executar(d.tipo, d.dados || {});
-    }, { connection: connection, concurrency: 5 });
+    }, { connection: cli, concurrency: 5 });
     _worker.on('failed', (job, err) => {
       console.error('[emailWorker] job falhou', job && job.id, err && err.message);
     });
