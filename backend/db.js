@@ -47,6 +47,14 @@ window.DB = (function () {
   var _versoes = {};          // versão por coleção (invalida índices de memória)
   var _rev = 0;               // revisão global: sobe a cada salvar() (invalida caches)
 
+  /* ---- A6: _scheduleSync — debounce 150 ms / teto 400 ms ---- */
+  var _timerSyncDebounce = null;
+  var _tempoPrimeiroSalvar = 0;
+  var _syncAgendado = false;
+
+  /* ---- A6: WeakMap por linha — último JSON stringificado (1 stringify por linha alterada) ---- */
+  var _ultimoJsonPorLinha = new WeakMap();
+
   /* ---------------- helpers de data (hora local, mata DT-11) ---------------- */
 
   function pad2(n) { return String(n).padStart(2, '0'); }
@@ -111,10 +119,51 @@ window.DB = (function () {
 
   function _deep(v) { return JSON.parse(JSON.stringify(v)); }
 
+  /* Retorna o JSON stringificado da linha, cacheado no WeakMap.
+     Uma mesma linha (mesmo objeto) é stringificada apenas 1 vez. */
+  function _jsonDaLinha(r) {
+    let json = _ultimoJsonPorLinha.get(r);
+    if (json === undefined) {
+      json = JSON.stringify(r);
+      _ultimoJsonPorLinha.set(r, json);
+    }
+    return json;
+  }
+
   function salvar() {
     if (!_loaded) return;
     _rev++;
-    Sync.notify();
+    _scheduleSync();
+  }
+
+  /* Agenda uma passada de sync com debounce de 150 ms e teto de 400 ms.
+     Vários salvar() em burst disparam uma única passada; se houver
+     salvar() contínuos além de 400 ms, a passada é forçada no teto. */
+  function _scheduleSync() {
+    const agora = Date.now();
+    if (_tempoPrimeiroSalvar === 0) _tempoPrimeiroSalvar = agora;
+
+    if (_timerSyncDebounce) clearTimeout(_timerSyncDebounce);
+
+    /* Teto: se já passou do teto desde o primeiro salvar, dispara já. */
+    if (agora - _tempoPrimeiroSalvar >= 400) {
+      _tempoPrimeiroSalvar = 0;
+      _syncAgendado = false;
+      Sync.notify();
+      return;
+    }
+
+    /* Debounce: agenda para daqui a 150 ms. */
+    if (!_syncAgendado) {
+      _syncAgendado = true;
+      _timerSyncDebounce = setTimeout(function () {
+        _timerSyncDebounce = null;
+        _syncAgendado = false;
+        _tempoPrimeiroSalvar = 0;
+        Sync.notify();
+      }, 150);
+      if (_timerSyncDebounce.unref) _timerSyncDebounce.unref();
+    }
   }
 
   function _keyOf(m, row) {
@@ -162,7 +211,7 @@ window.DB = (function () {
       const k = _keyOf(m, r);
       vistos.add(k);
       const orig = origMap.get(k);
-      if (orig === undefined || !_linhasIguais(orig, r)) upsert.push(_deep(r));
+      if (orig === undefined || !_linhasIguais(orig, r)) upsert.push(JSON.parse(_jsonDaLinha(r)));
       if (++desdeYield >= YIELD_A_CADA) {
         desdeYield = 0;
         await new Promise(res => setImmediate(res));
@@ -187,6 +236,11 @@ window.DB = (function () {
     for (const r of (upsert || [])) map.set(_keyOf(m, r), r);
     for (const r of (removed || [])) map.delete(_keyOf(m, r));
     _versoes[colecao] = (_versoes[colecao] || 0) + 1;
+    /* Após confirmar gravação no PG, invalida o cache de JSON do WeakMap
+       para não reusar JSON desatualizado na próxima passada. */
+    if ((upsert && upsert.length) || (removed && removed.length)) {
+      _ultimoJsonPorLinha = new WeakMap();
+    }
   }
 
   /* ---------------- carga do PostgreSQL ---------------- */
