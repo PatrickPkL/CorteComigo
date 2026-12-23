@@ -445,17 +445,22 @@ window.DB = (function () {
     const obj = { v: DB_VERSION, meta: { seq: 2000 } };
     pg_map.BY_COLECAO.favorites = null;
 
-    /* Carga em paralelo: cada tabela custa uma transação (BEGIN/SET ROLE/
-       SELECT/COMMIT). Em série, 25 tabelas = ~100 idas ao banco antes de
-       o site abrir. Com 8 trabalhadores o boot termina em ~1/4 do tempo. */
+    /* Carga em paralelo: antes cada tabela abria a própria transação
+       (BEGIN/SET ROLE/SELECT/COMMIT) — 31 tabelas = dezenas de idas ao
+       banco antes de o site abrir. Agora cada trabalhador abre UMA
+       transação e lê várias tabelas nela, com 8 trabalhadores em paralelo:
+       o boot remoto cai de ~8s para poucos segundos. */
     const fila = pg_map.MAP.slice();
-    const CONCORRENCIA = 8;
+    const _nConc = parseInt(process.env.CC_BOOT_CONCURRENCY, 10);
+    const CONCORRENCIA = Number.isFinite(_nConc) ? Math.max(1, Math.min(16, _nConc)) : 8;
     async function trabalhador() {
-      while (fila.length) {
-        const m = fila.shift();
-        const rows = await asAdmin(trx => trx(m.tabela).select('*'));
-        obj[m.colecao] = rows.map(r => m.toMem(r));
-      }
+      await asAdmin(async (trx) => {
+        while (fila.length) {
+          const m = fila.shift();
+          const rows = await trx(m.tabela).select('*');
+          obj[m.colecao] = rows.map(r => m.toMem(r));
+        }
+      });
     }
     await Promise.all(Array.from(
       { length: Math.min(CONCORRENCIA, fila.length) }, trabalhador));
