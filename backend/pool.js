@@ -36,20 +36,32 @@ if (_temSsl) {
   };
 }
 
+/* Pool configurável por ambiente. O espelho em memória atende quase tudo;
+   o PostgreSQL recebe apenas o sync em lote, o /health e jobs. Um teto
+   menor evita esgotar o limite de conexões do plano (Supabase/Hostinger)
+   sob picos, sem afetar a taxa de leitura. */
+function _envPoolInt(nome, padrao, min, max) {
+  const n = parseInt(process.env[nome], 10);
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : padrao;
+}
+const _poolMin = _envPoolInt('DB_POOL_MIN', 2, 0, 100);
+const _poolMax = Math.max(_poolMin, _envPoolInt('DB_POOL_MAX', 20, 1, 200));
+const _poolAcquireMs = _envPoolInt('DB_POOL_ACQUIRE_MS', 30000, 1000, 120000);
+
 const poolConfig = {
   client: 'pg',
   connection: _conn,
   pool: {
-    min: 2,
-    max: 50,
-    acquireTimeoutMillis: 30000,
+    min: _poolMin,
+    max: _poolMax,
+    acquireTimeoutMillis: _poolAcquireMs,
     createTimeoutMillis: 30000,
     destroyTimeoutMillis: 5000,
     idleTimeoutMillis: 30000,
     reapIntervalMillis: 1000,
     propagateCreateError: () => new Error('Failed to create connection'),
   },
-  acquireConnectionTimeout: 30000,
+  acquireConnectionTimeout: _poolAcquireMs,
 };
 
 const db = knex(poolConfig);

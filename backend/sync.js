@@ -44,6 +44,7 @@ let _ultimoErro = null;
 let _errosPorColecao = {}; // colecao -> { tentativas, proximaTentativaEm, ultimoErro }
 let _flushWaiters = [];
 let _timerRetry = null;
+let processadasNaUltima = 0;
 
 function _db() { return global.DB; }
 function _tick() { return new Promise(function (r) { setImmediate(r); }); }
@@ -90,7 +91,7 @@ function _pkCols(pk) {
 
 /* ---------------- escrita no PostgreSQL (em chunks) ---------------- */
 
-async function _writeCol(m, snap) {
+async function _writeColTrx(trx, m, snap) {
   const rows = snap.upsert || [];
   const removed = snap.removed || [];
   if (!rows.length && !removed.length) return;
@@ -101,7 +102,7 @@ async function _writeCol(m, snap) {
   const _delayTeste = Number(process.env.CC_SYNC_TEST_DELAY_MS || 0);
   if (_delayTeste > 0) await new Promise(r => setTimeout(r, _delayTeste));
 
-  await asAdmin(async function (trx) {
+  {
     const pkCols = _pkCols(m.pk);
     const casts = (pg_map.CASTS && pg_map.CASTS[m.tabela]) || {};
     /* PKs de texto (ex.: platform_settings.chave) não podem receber cast ::uuid */
@@ -125,35 +126,38 @@ async function _writeCol(m, snap) {
     }
 
     /* UPSERT em lotes (chunk seguro para o limite de parâmetros do PG) */
-    const conflictTarget = pkCols.map(c => '"' + c + '"').join(', ');
-    let cols = null;
-    let updateSet = null;
-    for (let i = 0; i < rows.length; i += CHUNK) {
-      const lote = rows.slice(i, i + CHUNK);
-      if (!cols) {
-        cols = Object.keys(m.toPg(lote[0]));
-        updateSet = cols.filter(c => !pkCols.includes(c))
-          .map(c => '"' + c + '" = EXCLUDED."' + c + '"').join(', ');
-      }
-      const placeholders = lote.map(function (row) {
-        const rowPg = m.toPg(row);
-        const vals = cols.map(col => _val(casts[col], rowPg[col]));
-        return '(' + vals.map(v => v.sql).join(', ') + ')';
-      }).join(', ');
-
-      const allRowBinds = [];
-      lote.forEach(function (row) {
-        const rowPg = m.toPg(row);
-        cols.forEach(function (col) {
-          const v = _val(casts[col], rowPg[col]);
-          allRowBinds.push.apply(allRowBinds, v.binds);
+    if (rows.length) {
+      const conflictTarget = pkCols.map(c => '"' + c + '"').join(', ');
+      const cols = Object.keys(m.toPg(rows[0]));
+      const updateSet = cols.filter(c => !pkCols.includes(c))
+        .map(c => '"' + c + '" = EXCLUDED."' + c + '"').join(', ');
+      for (let i = 0; i < rows.length; i += CHUNK) {
+        const lote = rows.slice(i, i + CHUNK);
+        /* Converte cada linha para o formato PostgreSQL UMA vez (antes toPg()
+           rodava duas vezes por linha, dobrando JSON/criptografia). */
+        const pares = lote.map(function (row) {
+          const rowPg = m.toPg(row);
+          const vals = cols.map(col => _val(casts[col], rowPg[col]));
+          return {
+            sql: '(' + vals.map(v => v.sql).join(', ') + ')',
+            binds: vals.reduce((acc, v) => acc.concat(v.binds), [])
+          };
         });
-      });
+        const placeholders = pares.map(p => p.sql).join(', ');
+        const allRowBinds = [];
+        pares.forEach(p => { allRowBinds.push.apply(allRowBinds, p.binds); });
 
-      const sql = 'INSERT INTO "' + m.tabela + '" ("' + cols.join('", "') + '") VALUES ' +
-        placeholders + ' ON CONFLICT (' + conflictTarget + ') DO UPDATE SET ' + updateSet;
-      await trx.raw(sql, allRowBinds);
+        const sql = 'INSERT INTO "' + m.tabela + '" ("' + cols.join('", "') + '") VALUES ' +
+          placeholders + ' ON CONFLICT (' + conflictTarget + ') DO UPDATE SET ' + updateSet;
+        await trx.raw(sql, allRowBinds);
+      }
     }
+  }
+}
+
+async function _writeCol(m, snap) {
+  await asAdmin(async function (trx) {
+    await _writeColTrx(trx, m, snap);
   });
 }
 
@@ -185,22 +189,35 @@ async function _passada() {
   const idPassada = _passesIniciadas;
   _emAndamento = true;
   let houveFalha = false;
+  let processadas = 0;
 
   try {
+    /* Só percorre coleções realmente alteradas desde o último sync. Antes
+       toda escrita varria as 31 tabelas (e o snapshot de cada uma) mesmo
+       quando só uma linha de uma coleção tinha mudado. */
+    let sujas = null;
+    try {
+      if (typeof DB.colecoesSujas === 'function') sujas = new Set(DB.colecoesSujas());
+    } catch (e) { sujas = null; }
+
     for (const m of pg_map.MAP) {
       const est = _errosPorColecao[m.colecao];
+      if (sujas && !sujas.has(m.colecao) && !est) continue;
       /* respeita o backoff: coleção que falhou só é retentada na hora certa */
       if (est && est.proximaTentativaEm && Date.now() < est.proximaTentativaEm) continue;
 
       try {
+        const revAntes = (typeof DB.rev === 'function') ? DB.rev() : null;
         const snap = await DB.snapshotParaSync(m.colecao);
         if (!snap || (!snap.upsert.length && !snap.removed.length)) {
           if (est) delete _errosPorColecao[m.colecao];
+          try { if (typeof DB.limparSuja === 'function') DB.limparSuja(m.colecao, revAntes); } catch (e) { /* opcional */ }
           continue;
         }
         await _writeCol(m, snap);
         DB.confirmarSync(m.colecao, snap.rev, snap.upsert, snap.removed);
         if (est) delete _errosPorColecao[m.colecao];
+        processadas++;
       } catch (e) {
         houveFalha = true;
         const anterior = _errosPorColecao[m.colecao] || { tentativas: 0 };
@@ -217,12 +234,13 @@ async function _passada() {
           tentativas + ', retry em ' + espera + 'ms): ' + msg);
         _agendarRetry();
       }
-      /* respira entre coleções para não segurar o event loop */
+      /* respira entre coleções com trabalho para não segurar o event loop */
       await _tick();
     }
     if (!houveFalha) _ultimoOkEm = new Date().toISOString();
   } finally {
     _emAndamento = false;
+    processadasNaUltima = processadas;
     if (idPassada > _passesConcluidas) _passesConcluidas = idPassada;
     _resolverWaiters();
     _agendarRetry();
@@ -302,14 +320,21 @@ function status() {
       ultimoErro: e.ultimoErro
     };
   });
+  let sujas = [];
+  try {
+    const DBs = _db();
+    if (DBs && typeof DBs.colecoesSujas === 'function') sujas = DBs.colecoesSujas();
+  } catch (e) { /* opcional */ }
   return {
     emAndamento: _emAndamento,
     filaPendente: _pendente,
     pendentes: colecoesComErro.length + ((_emAndamento || _pendente) ? 1 : 0),
     colecoesComErro: colecoesComErro,
+    colecoesSujas: sujas,
     ultimoErroEm: _ultimoErro,
     ultimoOkEm: _ultimoOkEm,
     passadas: _passesConcluidas,
+    processadas: processadasNaUltima,
     chunk: CHUNK
   };
 }

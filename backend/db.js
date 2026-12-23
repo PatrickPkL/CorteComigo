@@ -46,6 +46,18 @@ window.DB = (function () {
   var _orig = {};             // snapshot por coleção: Map pk -> linha clonada (o que está no PG)
   var _versoes = {};          // versão por coleção (invalida índices de memória)
   var _rev = 0;               // revisão global: sobe a cada salvar() (invalida caches)
+  var _revDados = 0;          // sobe só quando coleções de dados público mudam (cache público)
+  var _sujas = new Set();     // coleções com alteração local ainda não confirmada no PG
+  var _sujaRev = {};          // coleção -> rev do salvar() mais recente
+
+  /* Coleções "voláteis" (sessões, códigos, logs...) não invalidam o cache
+     das leituras públicas. Antes qualquer DB.salvar() (até login/auditoria)
+     limpava o cache inteiro do catálogo/salão. */
+  const VOLATEIS = new Set([
+    'sessions', 'sms_codes', 'magic_tokens', 'superadmin_sessions',
+    'audit_log', 'notifications', 'tickets', 'reports', 'reembolsos',
+    'referral_visits', 'referral_attributions', 'referral_commissions'
+  ]);
 
   /* Recarga de configuração direto do PostgreSQL (sem reiniciar) */
   var _recarregandoConfig = null;
@@ -122,9 +134,31 @@ window.DB = (function () {
 
   function _deep(v) { return JSON.parse(JSON.stringify(v)); }
 
-  function salvar() {
+  /* salvar() sem argumento continua marcando TODAS as coleções (seguro para
+     chamadas antigas). salvar('appointments') / salvar(['appointments','clients'])
+     marca só as coleções alteradas: o sync deixa de varrer as 31 tabelas a
+     cada escrita e o cache público só é invalidado quando dados públicos
+     realmente mudam. */
+  function salvar(colecaoOuLista) {
     if (!_loaded) return;
     _rev++;
+    let tocouDados = false;
+    if (typeof colecaoOuLista === 'string' || Array.isArray(colecaoOuLista)) {
+      const lista = Array.isArray(colecaoOuLista) ? colecaoOuLista : [colecaoOuLista];
+      for (const col of lista) {
+        if (!col || !pg_map.BY_COLECAO[col] || !pg_map.BY_COLECAO[col].tabela) continue;
+        _sujas.add(col);
+        _sujaRev[col] = _rev;
+        if (!VOLATEIS.has(col)) tocouDados = true;
+      }
+    } else {
+      for (const m of pg_map.MAP) {
+        _sujas.add(m.colecao);
+        _sujaRev[m.colecao] = _rev;
+      }
+      tocouDados = true;
+    }
+    if (tocouDados) _revDados++;
     Sync.notify();
   }
 
@@ -162,6 +196,9 @@ window.DB = (function () {
     if (!_loaded) return null;
     const m = pg_map.BY_COLECAO[colecao];
     if (!m || !m.tabela) return null;
+    /* rev do INÍCIO do snapshot: se algo mudar durante os yields, a marca
+       de suja continua com rev maior e a próxima passada pega a mudança. */
+    const revSnapshot = _rev;
     const cur = (db && db[colecao]) || [];
     const origMap = _orig[colecao] || new Map();
     const vistos = new Set();
@@ -185,7 +222,7 @@ window.DB = (function () {
       if (!vistos.has(k)) removed.push(orig);
     }
     if (!upsert.length && !removed.length) return null;
-    return { rev: _rev, upsert, removed };
+    return { rev: revSnapshot, upsert, removed };
   }
 
   /* Avança _orig SOMENTE para o que foi commitado (as linhas clonadas que
@@ -198,6 +235,29 @@ window.DB = (function () {
     for (const r of (upsert || [])) map.set(_keyOf(m, r), r);
     for (const r of (removed || [])) map.delete(_keyOf(m, r));
     _versoes[colecao] = (_versoes[colecao] || 0) + 1;
+    /* Limpa a marca de "suja" somente se nenhum salvar() dessa coleção
+       aconteceu depois do snapshot (rev mais novo continua pendente). */
+    if (_sujaRev[colecao] != null && _sujaRev[colecao] <= rev) {
+      _sujas.delete(colecao);
+      delete _sujaRev[colecao];
+    }
+  }
+
+  function colecoesSujas() {
+    if (!_sujas.size) return [];
+    const out = [];
+    for (const m of pg_map.MAP) if (_sujas.has(m.colecao)) out.push(m.colecao);
+    return out;
+  }
+
+  /* Usado quando o snapshot não encontrou diferenças (salvar sem mudança
+     real). Só limpa se nenhum salvar() mais novo tocou a coleção. */
+  function limparSuja(colecao, revLimite) {
+    if (_sujaRev[colecao] == null) { _sujas.delete(colecao); return; }
+    if (revLimite == null || _sujaRev[colecao] <= revLimite) {
+      _sujas.delete(colecao);
+      delete _sujaRev[colecao];
+    }
   }
 
   /* ---------------- recarga de configuração a partir do PostgreSQL ----------------
@@ -337,6 +397,7 @@ window.DB = (function () {
 
       if (total > 0) {
         _rev++;
+        _revDados++;
         for (const col of CONFIG_COLECOES.concat(['users'])) {
           if (porColecao[col] > 0) _versoes[col] = (_versoes[col] || 0) + 1;
         }
@@ -460,6 +521,8 @@ window.DB = (function () {
     pg_map.MAP.forEach(m => { _orig[m.colecao] = new Map(); });
     _orig.favorites = new Map();
     _versoes = {};
+    _sujas = new Set();
+    _sujaRev = {};
     Sync.reset();
   }
 
@@ -473,6 +536,9 @@ window.DB = (function () {
     reset,
     versao: colecao => (_versoes[colecao] || 0),
     rev: () => _rev,
+    revDados: () => _revDados,
+    colecoesSujas,
+    limparSuja,
     estaCarregado: () => _loaded,
 
     /* write-through / shutdown / observabilidade */

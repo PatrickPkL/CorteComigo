@@ -98,14 +98,16 @@ window.API = (function () {
   }
 
   /* Cache em memória das leituras PÚBLICAS (catálogo, salão, busca,
-     disponibilidade). A chave inclui DB.rev(), que sobe em todo salvar():
-     qualquer escrita limpa o cache na hora — sem TTL longo e sem risco de
-     dado velho. Nada específico de usuário/sessão entra aqui. */
+     disponibilidade). A chave inclui DB.revDados(), que sobe só quando
+     coleções de dados público mudam: qualquer escrita pública limpa o
+     cache na hora, mas login/sessão/auditoria/notificação (voláteis) não
+     derrubam mais o catálogo inteiro. Nada específico de usuário/sessão
+     entra aqui. */
   const _cacheLeitura = new Map();
   let _cacheLeituraRev = -1;
   function _comCache(nome, ttlMs, fn) {
     return function () {
-      const rev = DB.rev();
+      const rev = (typeof DB.revDados === 'function') ? DB.revDados() : DB.rev();
       if (rev !== _cacheLeituraRev) {
         _cacheLeitura.clear();
         _cacheLeituraRev = rev;
@@ -151,7 +153,7 @@ window.API = (function () {
     if (d.audit_log.length > 1000) {
       d.audit_log = d.audit_log.slice(-1000);
     }
-    DB.salvar();
+    DB.salvar('audit_log');
   }
 
   function meusLogsDeAcesso() {
@@ -535,7 +537,7 @@ function lojaPublica(l, ctx) {
     });
     if (!shop.name.trim()) err(400, 'Nome do salão é obrigatório.');
     shop.updated_at = agoraISO();
-    DB.salvar();
+    DB.salvar('barbershops');
     localStorage.setItem('barbershop', JSON.stringify(shop));
     return shop;
   }
@@ -644,7 +646,7 @@ function lojaPublica(l, ctx) {
     if (!registro) err(404, 'Link inválido ou já utilizado.');
     if (new Date(registro.expires_at) < new Date()) err(410, 'Link expirado. Solicite um novo.');
     registro.used = 1;
-    DB.salvar();
+    DB.salvar('magic_tokens');
     var usuario = (_db().users || []).find(function(u) { return u.id === registro.user_id; });
     if (!usuario) err(404, 'Usuário não encontrado.');
     var sessao = Auth.criarSessao(usuario.id);
@@ -725,7 +727,7 @@ function lojaPublica(l, ctx) {
         enviados++;
       }
     });
-    if (enviados) DB.salvar();
+    if (enviados) DB.salvar('appointments');
     return enviados;
   }
 
@@ -769,7 +771,7 @@ function lojaPublica(l, ctx) {
       created_at: agoraISO(),
       expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
     });
-    DB.salvar();
+    DB.salvar('superadmin_sessions');
     return { token: token, email: email };
   }
 
@@ -789,7 +791,7 @@ function lojaPublica(l, ctx) {
   function superAdminLogout(token) {
     var tk = String(token || '').trim();
     _db().superadmin_sessions = (_db().superadmin_sessions || []).filter(function(s) { return s.token !== tk; });
-    DB.salvar();
+    DB.salvar('superadmin_sessions');
     return { ok: true };
   }
 
@@ -1362,7 +1364,7 @@ function lojaPublica(l, ctx) {
       created_at: agoraISO()
     };
     DB._d().services.push(svc);
-    DB.salvar();
+    DB.salvar('services');
     return svc;
   }
 
@@ -1377,7 +1379,7 @@ function lojaPublica(l, ctx) {
     });
     if (patch.active !== undefined) svc.active = patch.active ? 1 : 0;
     if (patch.sort_order !== undefined) svc.sort_order = Number(patch.sort_order);
-    DB.salvar();
+    DB.salvar('services');
     return svc;
   }
 
@@ -1389,7 +1391,7 @@ function lojaPublica(l, ctx) {
     // DELETE físico (RF-020); snapshots em appointment_services são preservados
     db.professional_services = db.professional_services.filter(ps => ps.service_id != id);
     db.services = db.services.filter(s => s.id != id);
-    DB.salvar();
+    DB.salvar(['services', 'professional_services']);
     return { ok: true };
   }
 
@@ -1596,7 +1598,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     /* vínculos com serviços */
     if (Array.isArray(dados.service_ids)) substituirVinculos(prof.id, dados.service_ids);
 
-    DB.salvar();
+    DB.salvar(['users', 'professionals', 'working_hours', 'professional_services']);
     return prof;
   }
 
@@ -1618,7 +1620,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
   function codigoUnicoDaLoja(shop) {
     if (!shop.codigo_unico) {
       shop.codigo_unico = Auth.gerarCodigoUnico();
-      DB.salvar();
+      DB.salvar('barbershops');
     }
     return shop.codigo_unico;
   }
@@ -1742,7 +1744,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     db.users.push(conta);
 
     _auditLog(user.id, 'criar_dependente', { dependente_id: conta.id });
-    DB.salvar();
+    DB.salvar('users');
     return {
       id: conta.id, name: conta.name, email: conta.email,
       barbershop_id: conta.barbershop_id, created_at: conta.created_at,
@@ -1795,7 +1797,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     conta.barbershop_id = null;
     if (conta.role !== 'cliente') conta.role = 'cliente';
     _auditLog(user.id, 'desvincular_minha_conta', { barbershop_id: shopId, via: user.role });
-    DB.salvar();
+    DB.salvar('users');
     Auth.logout();
     return { ok: true, message: 'Conexão com a empresa removida. Você pode logar como outro usuário.' };
   }
@@ -1865,6 +1867,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
           err(409, 'Já está no número de dependentes desta conta');
         }
         usuario.barbershop_id = loja.id;
+        DB.salvar('users');
         _auditLog(usuario.id, 'vincular_dependente', { barbershop_id: loja.id, via: 'codigo_login' });
       }
 
@@ -1943,7 +1946,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     };
     db.users.push(conta);
     _auditLog(conta.id, 'criar_conta_dependente', { nome: conta.name });
-    DB.salvar();
+    DB.salvar('users');
     return { ok: true, id: conta.id, link_pendente: true };
   }
 
@@ -1978,7 +1981,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     conta.role = 'dependente';
     conta.barbershop_id = loja.id;
     _auditLog(conta.id, 'vincular_dependente', { barbershop_id: loja.id, via: 'painel' });
-    DB.salvar();
+    DB.salvar('users');
     return {
       ok: true,
       user: Auth.publicUser(conta),
@@ -1999,7 +2002,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     conta.role = 'cliente';
     conta.barbershop_id = null;
     _auditLog(conta.id, 'desvincular_dependente', { barbershop_id: shopId, via: 'proprio' });
-    DB.salvar();
+    DB.salvar('users');
     return { ok: true, user: Auth.publicUser(conta) };
   }
 
@@ -2014,7 +2017,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     alvo.role = 'cliente';
     alvo.barbershop_id = null;
     _auditLog(user.id, 'desvincular_dependente', { dependente_id: alvo.id, via: user.role });
-    DB.salvar();
+    DB.salvar('users');
     return { ok: true, id: alvo.id };
   }
 
@@ -2063,7 +2066,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
 
     if (Array.isArray(patch.service_ids)) substituirVinculos(prof.id, patch.service_ids);
 
-    DB.salvar();
+    DB.salvar(['professionals', 'working_hours', 'professional_services']);
     return prof;
   }
 
@@ -2124,7 +2127,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       });
     });
 
-    DB.salvar();
+    DB.salvar(['working_hours', 'barbershops']);
     return horariosDaLoja(shop.id, true);
   }
 
@@ -2138,7 +2141,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     });
     if (patch.is_open !== undefined) w.is_open = patch.is_open ? 1 : 0;
     shop.horarios_configurados = 1;
-    DB.salvar();
+    DB.salvar(['working_hours', 'barbershops']);
     return w;
   }
 
@@ -2165,7 +2168,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       reason: String(dados.reason || '')
     };
     DB._d().schedule_exceptions.push(exc);
-    DB.salvar();
+    DB.salvar('schedule_exceptions');
     return exc;
   }
 
@@ -2176,7 +2179,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const x = db.schedule_exceptions.find(e => e.id == id && e.barbershop_id === shop.id);
     if (!x) err(404, 'Exceção não encontrada.');
     db.schedule_exceptions = db.schedule_exceptions.filter(e => e.id != id);
-    DB.salvar();
+    DB.salvar('schedule_exceptions');
     return { ok: true };
   }
 
@@ -2672,7 +2675,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       client_email: ag.client_email
     }, user ? user.id : null).id;
 
-    DB.salvar();
+    DB.salvar(['appointments', 'appointment_services', 'clients']);
 
     /* notificar dono da loja por e-mail */
     try {
@@ -2907,7 +2910,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       c.last_visit_at = ag.ends_at;
     }
 
-    DB.salvar();
+    DB.salvar(['appointments', 'clients']);
 
     /* notificação de mudança de status para o cliente (RF-066) */
     if (novoStatus !== statusAnterior && ag.user_id) {
@@ -2937,7 +2940,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     if (!ag) err(404, 'Agendamento não encontrado.');
     db.appointment_services = db.appointment_services.filter(i => i.appointment_id != id);
     db.appointments = db.appointments.filter(a => a.id != id);
-    DB.salvar();
+    DB.salvar(['appointments', 'appointment_services']);
     return { ok: true };
   }
 
@@ -3017,7 +3020,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       last_visit_at: null, user_id: null, created_at: agoraLocal()
     };
     DB._d().clients.push(c);
-    DB.salvar();
+    DB.salvar('clients');
     return clientePublico(c);
   }
 
@@ -3052,7 +3055,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       c.email = em;
     }
     if (patch.notes !== undefined) c.notes = String(patch.notes);
-    DB.salvar();
+    DB.salvar('clients');
     return clientePublico(c);
   }
 
@@ -3486,7 +3489,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
         else db.relatorios_diarios.push(snap);
       }
     }
-    DB.salvar();
+    DB.salvar('relatorios_diarios');
     return db.relatorios_diarios.filter(r => alvos.indexOf(r.data) >= 0).length;
   }
 
@@ -3765,7 +3768,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       created_at: agoraLocal()
     };
     DB._d().reviews.push(r);
-    DB.salvar();
+    DB.salvar('reviews');
     return r;
   }
 
@@ -3845,7 +3848,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     };
     db.reports = db.reports || [];
     db.reports.push(r);
-    DB.salvar();
+    DB.salvar('reports');
     _auditLog(user.id, 'denunciar_perfil', { target_type: targetType, target_id: targetUserId || targetBarbershopId || targetClientId, reason: motivo });
     return { ok: true, id: r.id, status: r.status };
   }
@@ -3887,7 +3890,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       db.blocked_clients = db.blocked_clients || [];
       db.blocked_clients.push({ barbershop_id: shop.id, client_id: c.id, created_at: agoraISO() });
     }
-    DB.salvar();
+    DB.salvar('blocked_clients');
     _auditLog(sessao().id, 'bloquear_cliente', { client_id: c.id, client_name: c.name });
     return { ok: true, bloqueado: true };
   }
@@ -3899,7 +3902,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     if (!c) err(404, 'Cliente não encontrado.');
     db.blocked_clients = (db.blocked_clients || []).filter(b =>
       !(b.barbershop_id == shop.id && b.client_id == c.id));
-    DB.salvar();
+    DB.salvar('blocked_clients');
     _auditLog(sessao().id, 'desbloquear_cliente', { client_id: c.id, client_name: c.name });
     return { ok: true, bloqueado: false };
   }
@@ -4140,7 +4143,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const { shop } = exigirDono();
     shop.logo_url = dataUrl;
     shop.updated_at = agoraISO();
-    DB.salvar();
+    DB.salvar('barbershops');
     localStorage.setItem('barbershop', JSON.stringify(shop));
     return { logo_url: shop.logo_url };
   }
@@ -4163,7 +4166,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     }
     shop.cover_url = dataUrl;
     shop.updated_at = agoraISO();
-    DB.salvar();
+    DB.salvar(['barbershops', 'gallery_images']);
     localStorage.setItem('barbershop', JSON.stringify(shop));
     return { cover_url: shop.cover_url, gallery_image_id: galleryId };
   }
@@ -4203,7 +4206,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       db.gallery_images.push(g);
       return g;
     });
-    DB.salvar();
+    DB.salvar('gallery_images');
     return criadas;
   }
 
@@ -4216,7 +4219,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     db.gallery_images = db.gallery_images.filter(g2 => g2.id != imageId);
     if (shop.logo_url === g.url) shop.logo_url = null;
     if (shop.cover_url === g.url) shop.cover_url = null;   // RF-064
-    DB.salvar();
+    DB.salvar(['gallery_images', 'barbershops']);
     localStorage.setItem('barbershop', JSON.stringify(shop));
     return { ok: true };
   }
@@ -4271,14 +4274,14 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const n = DB._d().notifications.find(x => x.id == id && x.user_id === user.id);
     if (!n) err(404, 'Notificação não encontrada.');
     n.read = 1;
-    DB.salvar();
+    DB.salvar('notifications');
     return { ok: true };
   }
 
   function marcarTodasLidas() {
     const user = sessao();
     DB._d().notifications.forEach(n => { if (n.user_id === user.id) n.read = 1; });
-    DB.salvar();
+    DB.salvar('notifications');
     return { ok: true };
   }
 
@@ -4327,7 +4330,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
         }
       });
 
-    if (criados) DB.salvar();
+    if (criados) DB.salvar('notifications');
     return { reminders_created: criados };
   }
 
@@ -4384,9 +4387,9 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     }
 
     if (!mudou) return Auth.publicUser(user);
-    /* rastro LGPD: a tela de segurança mostra "alterar_dados" e sem esta
-       entrada a aba ficava permanentemente sem esse registro.
-       _auditLog já chama DB.salvar() — não salvar duas vezes. */
+    /* Os dados do usuário precisam ser persistidos; o _auditLog cuida
+       apenas da coleção audit_log. */
+    DB.salvar('users');
     _auditLog(user.id, senhaTrocada ? 'alterar_senha' : 'alterar_dados', {
       campos: senhaTrocada
         ? ['senha']
@@ -4426,12 +4429,12 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     }
     user.password_hash = Auth.hashSenha(nova);
     user.senha_trocada_em = agoraISO();
-    DB.salvar();
+    DB.salvar('users');
     /* [SEGURANÇA] Senha trocada invalida as outras sessões: quem tinha a
        senha antiga não continua autenticado em outro dispositivo. */
     try {
-      db.sessions = (DB._d().sessions || []).filter(s => s.user_id !== user.id);
-      DB.salvar();
+      DB._d().sessions = (DB._d().sessions || []).filter(s => s.user_id !== user.id);
+      DB.salvar('sessions');
     } catch (e) { /* sem coleção de sessões: segue o fluxo normal */ }
     return true;
   }
@@ -4439,7 +4442,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
   function atualizarPreferencias(prefs) {
     const user = sessao();
     user.prefs = Object.assign({}, user.prefs || {}, prefs || {});
-    DB.salvar();
+    DB.salvar('users');
     localStorage.setItem('user', JSON.stringify(Auth.publicUser(user)));
     return user.prefs;
   }
@@ -4573,14 +4576,14 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const existente = db.favorites.find(f => f.user_id === user.id && f.barbershop_id == shopId);
     if (existente) {
       db.favorites = db.favorites.filter(f => f.id !== existente.id);
-      DB.salvar();
+      DB.salvar('favorites');
       return { favorito: false };
     }
     db.favorites.push({
       id: DB.proximoId(), user_id: user.id,
       barbershop_id: shopId, created_at: agoraISO()
     });
-    DB.salvar();
+    DB.salvar('favorites');
     return { favorito: true };
   }
 
@@ -4620,7 +4623,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       updated_at: agoraISO()
     };
     DB._d().tickets.push(t);
-    DB.salvar();
+    DB.salvar('tickets');
     return t;
   }
 
@@ -5143,7 +5146,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       return c;
     });
     _auditLog(user.id, 'revogar_consentimento', { tipo: tipo });
-    DB.salvar();
+    DB.salvar('users');
     return { ok: true, consentimentos: user.consentimentos };
   }
 
@@ -5331,7 +5334,7 @@ function enviarSolicitacaoLGPD(dados) {
       consent_version: consentimento,
       visited_at: agoraISO()
     });
-    DB.salvar();
+    DB.salvar('referral_visits');
     return { ok: true, tracked: true };
   }
 
@@ -5372,7 +5375,7 @@ function enviarSolicitacaoLGPD(dados) {
         first_click_at: visita.visited_at,
         attributed_at: agoraISO()
       });
-      DB.salvar();
+      DB.salvar('referral_attributions');
       return true;
     } catch (e) {
       console.error('[indicacao] falha ao atribuir:', e && (e.error || e.message));
@@ -5415,7 +5418,7 @@ function enviarSolicitacaoLGPD(dados) {
         created_at: agoraISO(),
         updated_at: agoraISO()
       });
-      DB.salvar();
+      DB.salvar('referral_commissions');
       return true;
     } catch (e) {
       console.error('[indicacao] falha ao registrar comissão:', e && (e.error || e.message));
@@ -5438,7 +5441,7 @@ function enviarSolicitacaoLGPD(dados) {
       com.canceled_at = agoraISO();
       com.cancel_reason = String(motivo || 'estorno').slice(0, 120);
       com.updated_at = agoraISO();
-      DB.salvar();
+      DB.salvar('referral_commissions');
       return true;
     } catch (e) {
       console.error('[indicacao] falha ao cancelar comissão:', e && (e.error || e.message));

@@ -131,6 +131,10 @@ const MIME = {
   '.map': 'application/json'
 };
 
+/* Cache dos arquivos estáticos (conteúdo, ETag e versões comprimidas). */
+const _staticCache = new Map();
+const STATIC_CACHE_MAX = _envInt('CC_STATIC_CACHE_MAX', 600, 10, 10000);
+
 /* Cabeçalhos de segurança aplicados a TODAS as respostas (RNF-14) */
 function headersPadrao(extra) {
   const base = {
@@ -150,6 +154,23 @@ function headersPadrao(extra) {
 
 /* ---------------- compressão (gzip/brotli) ---------------- */
 
+/* Nível/qualidade configuráveis. O padrão antigo (brotli qualidade 11,
+   gzip nível 9) gastava ~14 ms de CPU por resposta de ~7 KB e travava o
+   event loop sob concorrência. Qualidade 4 no brotli / nível 6 no gzip
+   entrega praticamente o mesmo tamanho em ~0,05 ms. */
+function _envInt(nome, padrao, min, max) {
+  const n = parseInt(process.env[nome], 10);
+  return Number.isFinite(n) ? Math.max(min, Math.min(max, n)) : padrao;
+}
+const BR_QUALITY = _envInt('CC_BROTLI_QUALITY', 4, 0, 11);
+const GZ_LEVEL = _envInt('CC_GZIP_LEVEL', 6, 0, 9);
+const _brOpcoes = {
+  params: {
+    [zlib.constants.BROTLI_PARAM_QUALITY]: BR_QUALITY,
+    [zlib.constants.BROTLI_PARAM_MODE]: zlib.constants.BROTLI_MODE_TEXT
+  }
+};
+
 /* Negocia a codificação com o navegador. Prefere brotli; cai para gzip. */
 function codificacaoAceita(req) {
   const h = String((req && req.headers && req.headers['accept-encoding']) || '').toLowerCase();
@@ -159,19 +180,19 @@ function codificacaoAceita(req) {
 }
 
 function comprimirBuffer(buf, codificacao) {
-  if (codificacao === 'br') return zlib.brotliCompressSync(buf);
-  return zlib.gzipSync(buf);
+  if (codificacao === 'br') return zlib.brotliCompressSync(buf, _brOpcoes);
+  return zlib.gzipSync(buf, { level: GZ_LEVEL });
 }
 
-function json(res, status, obj) {
+function json(res, status, obj, extraHeaders) {
   const corpo = Buffer.from(JSON.stringify(obj), 'utf8');
   /* Respostas pequenas não compensam o custo de comprimir. */
   const codificacao = corpo.length >= 1024 ? codificacaoAceita(res.req) : null;
-  const headers = {
+  const headers = Object.assign({
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'Vary': 'Accept-Encoding'
-  };
+  }, extraHeaders || {});
   let saida = corpo;
   if (codificacao) {
     saida = comprimirBuffer(corpo, codificacao);
@@ -190,8 +211,8 @@ function mascararEmail(e) {
 
 /* ---------------- rate-limit ---------------- */
 const _rateMap = new Map();
-const RATE_WINDOW_MS = 60000;
-const RATE_MAX = 300;
+const RATE_WINDOW_MS = _envInt('CC_RATE_WINDOW_MS', 60000, 1000, 3600000);
+const RATE_MAX = _envInt('CC_RATE_MAX', 1200, 10, 10000000);
 
 /* Atrás do proxy (Render) o remoteAddress é o IP do proxy, compartilhado
    por todos os clientes — o teto viraria global e estouraria com o polling
@@ -1244,8 +1265,10 @@ function servirEstatico(req, res, url) {
   }
 
   let arquivo = alvo;
+  let st;
   try {
-    if (fs.statSync(alvo).isDirectory()) {
+    st = fs.statSync(alvo);
+    if (st.isDirectory()) {
       const index = path.join(alvo, 'index.html');
       /* Pasta sem index (ex.: /public/, gerado por link relativo em página
          com <base href="/public/">) vai para a tela inicial em vez de
@@ -1255,51 +1278,89 @@ function servirEstatico(req, res, url) {
         return res.end();
       }
       arquivo = index;
+      st = fs.statSync(arquivo);
     }
   } catch (e) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('404 — não encontrado: ' + caminho);
   }
 
-  fs.readFile(arquivo, (err, dados) => {
-    if (err) {
+  const ext = path.extname(arquivo).toLowerCase();
+  const tipo = MIME[ext] || 'application/octet-stream';
+
+  /* Cache em memória do arquivo + ETag + versões comprimidas (br/gzip).
+     Antes cada requisição fazia readFile + SHA1 + brotli qualidade 11 de
+     novo (~14 ms de CPU por asset). O cache é validado por mtime/tamanho,
+     então alterações em disco continuam aparecendo sem reiniciar. */
+  let item = _staticCache.get(arquivo);
+  if (!item || item.mtimeMs !== st.mtimeMs || item.size !== st.size || item.ctimeMs !== st.ctimeMs) {
+    let dados;
+    try {
+      dados = fs.readFileSync(arquivo);
+    } catch (e) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       return res.end('404 — não encontrado: ' + caminho);
     }
-    const ext = path.extname(arquivo).toLowerCase();
-    const tipo = MIME[ext] || 'application/octet-stream';
-    /* ETag pelo conteúdo: permite 304 (não rebaixa o arquivo) e cache
-       com revalidação — sem risco de servir versão velha após deploy. */
-    const etag = '"' + crypto.createHash('sha1').update(dados).digest('hex').slice(0, 20) + '"';
-    const ehHtml = ext === '.html';
-    /* HTML sempre revalida; assets ficam 5 min no navegador e depois
-       revalidam por ETag (304 barato). Janela curta evita asset velho
-       logo após um deploy. */
-    const cacheControl = ehHtml ? 'no-cache' : 'public, max-age=300, must-revalidate';
-
-    const ifNoneMatch = req.headers['if-none-match'];
-    if (ifNoneMatch && ifNoneMatch === etag) {
-      res.writeHead(304, { 'ETag': etag, 'Cache-Control': cacheControl, 'Vary': 'Accept-Encoding' });
-      return res.end();
-    }
-
-    const headers = {
-      'Content-Type': tipo,
-      'ETag': etag,
-      'Cache-Control': cacheControl,
-      'Vary': 'Accept-Encoding'
+    item = {
+      mtimeMs: st.mtimeMs,
+      ctimeMs: st.ctimeMs,
+      size: st.size,
+      buf: dados,
+      /* ETag pelo conteúdo: permite 304 (não rebaixa o arquivo) e cache
+         com revalidação — sem risco de servir versão velha após deploy. */
+      etag: '"' + crypto.createHash('sha1').update(dados).digest('hex').slice(0, 20) + '"',
+      tipo: tipo,
+      comprimivel: /^(text\/|application\/(json|javascript|xml))/.test(tipo) || ext === '.svg',
+      br: null,
+      gzip: null
     };
-    /* Compressão só para texto; imagens já vêm comprimidas. */
-    const comprimivel = /^(text\/|application\/(json|javascript|xml))/.test(tipo) || ext === '.svg';
-    const codificacao = comprimivel ? codificacaoAceita(req) : null;
-    let corpo = dados;
-    if (codificacao) {
-      corpo = comprimirBuffer(dados, codificacao);
-      headers['Content-Encoding'] = codificacao;
+    if (_staticCache.size >= STATIC_CACHE_MAX) {
+      const maisAntigo = _staticCache.keys().next().value;
+      if (maisAntigo !== undefined) _staticCache.delete(maisAntigo);
     }
-    headers['Content-Length'] = corpo.length;
-    res.writeHead(200, headers);
-    res.end(req.method === 'HEAD' ? undefined : corpo);
+    _staticCache.set(arquivo, item);
+  }
+
+  const ehHtml = ext === '.html';
+  /* HTML sempre revalida; assets ficam 5 min no navegador e depois
+     revalidam por ETag (304 barato). Janela curta evita asset velho
+     logo após um deploy. */
+  const cacheControl = ehHtml ? 'no-cache' : 'public, max-age=300, must-revalidate';
+
+  const ifNoneMatch = req.headers['if-none-match'];
+  if (ifNoneMatch && _etagConfere(ifNoneMatch, item.etag)) {
+    res.writeHead(304, { 'ETag': item.etag, 'Cache-Control': cacheControl, 'Vary': 'Accept-Encoding' });
+    return res.end();
+  }
+
+  const headers = {
+    'Content-Type': item.tipo,
+    'ETag': item.etag,
+    'Cache-Control': cacheControl,
+    'Vary': 'Accept-Encoding'
+  };
+  /* Compressão só para texto; imagens já vêm comprimidas. */
+  const codificacao = item.comprimivel ? codificacaoAceita(req) : null;
+  let corpo = item.buf;
+  if (codificacao === 'br') {
+    if (!item.br) item.br = comprimirBuffer(item.buf, 'br');
+    corpo = item.br;
+    headers['Content-Encoding'] = 'br';
+  } else if (codificacao === 'gzip') {
+    if (!item.gzip) item.gzip = comprimirBuffer(item.buf, 'gzip');
+    corpo = item.gzip;
+    headers['Content-Encoding'] = 'gzip';
+  }
+  headers['Content-Length'] = corpo.length;
+  res.writeHead(200, headers);
+  res.end(req.method === 'HEAD' ? undefined : corpo);
+}
+
+function _etagConfere(cabecalho, etag) {
+  const alvo = String(etag).replace(/^W\//, '');
+  return String(cabecalho).split(',').some(function (parte) {
+    const p = parte.trim();
+    return p === '*' || p.replace(/^W\//, '') === alvo;
   });
 }
 

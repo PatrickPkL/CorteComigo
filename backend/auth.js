@@ -211,7 +211,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     if (s.expires_at <= new Date().toISOString()) {
       // RF-006: purga na verificação
       db.sessions = db.sessions.filter(x => x.token !== token);
-      DB.salvar();
+      DB.salvar('sessions');
       limparSessao();
       return null;
     }
@@ -248,7 +248,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     const expira = new Date(Date.now() + TOKEN_TTL_DIAS * 24 * 3600 * 1000).toISOString();
     const sessao = { id: DB.proximoId(), user_id: userId, token: gerarToken(), expires_at: expira };
     db.sessions.push(sessao);
-    DB.salvar();
+    DB.salvar('sessions');
     localStorage.setItem('token', sessao.token);
     const u = IDX.usuarioPorId().get(userId);
     const shop = salaoDoUsuario(u);
@@ -270,7 +270,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       : localStorage.getItem('token'));
     // RF-008: invalida somente o token atual
     db.sessions = db.sessions.filter(s => s.token !== token);
-    DB.salvar();
+    DB.salvar('sessions');
     limparSessao();
   }
 
@@ -418,7 +418,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       created_at: new Date().toISOString()
     };
     db.sms_codes.push(registro);
-    DB.salvar();
+    DB.salvar('sms_codes');
     console.info('[Auth] Código de verificação gerado para ' + ident + '.');
 
     MailQueue.enviar('codigoVerificacao', { email: emailCodigo, code: code }, function() {
@@ -456,7 +456,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
         used: 0,
         created_at: agora.toISOString()
       });
-      DB.salvar();
+      DB.salvar('magic_tokens');
       var nomeUser = existente ? existente.name : (dados.name || 'Usuário');
       MailQueue.enviar('linkMagico', { email: emailDestino, token: token, nome: nomeUser }, function() {
         return Mailer.enviarLinkMagico(emailDestino, token, nomeUser);
@@ -535,7 +535,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       payload: { modo: 'recuperacao' },
       created_at: new Date(agora).toISOString()
     });
-    DB.salvar();
+    DB.salvar('sms_codes');
     console.info('[Auth] Código de recuperação gerado para ' + ident + '.');
 
     MailQueue.enviar('codigoRecuperacao', { email: ident, code: code, nome: usuario.name }, function() {
@@ -565,18 +565,18 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     if (!reg) throw { status: 400, error: 'Nenhum código ativo. Solicite um novo código.' };
     if (reg.attempts >= MAX_TENTATIVAS) {
       db.sms_codes = db.sms_codes.filter(c => c.id !== reg.id);
-      DB.salvar();
+      DB.salvar('sms_codes');
       throw { status: 400, error: 'Código bloqueado após 5 tentativas. Solicite um novo.' };
     }
     if (agoraMs() > reg.expires_at) {
       db.sms_codes = db.sms_codes.filter(c => c.id !== reg.id);
-      DB.salvar();
+      DB.salvar('sms_codes');
       throw { status: 400, error: 'Código expirado. Solicite um novo código.' };
     }
     if (code.length !== 6) throw { status: 400, error: 'Informe o código de 6 dígitos.' };
     if (reg.code !== code) {
       reg.attempts += 1;
-      DB.salvar();
+      DB.salvar('sms_codes');
       registrarFalhaLogin(ident);
       const restantes = MAX_TENTATIVAS - reg.attempts;
       throw { status: 400, error: 'Código incorreto.' + (restantes > 0 ? ' Tentativas restantes: ' + restantes + '.' : '') };
@@ -654,7 +654,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       usuario.verified = 1;
       if (p.name) usuario.name = p.name;
       if (p.email) usuario.email = p.email;
-      DB.salvar();
+      DB.salvar(['users', 'sms_codes']);
       if (usuario.role === 'dono' || usuario.role === 'barbeiro') {
         barbearia = salaoDoUsuario(usuario);
       }
@@ -764,7 +764,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
 
     usuario.password_hash = hashSenha(novaSenha);
     usuario.updated_at = new Date().toISOString();
-    DB.salvar();
+    DB.salvar('users');
     _auditLog(userId, 'alterar_senha');
     logoutTodos(userId); // invalida todas as sessões
     return { ok: true };
@@ -810,7 +810,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       used: 0,
       created_at: new Date(agora).toISOString()
     });
-    DB.salvar();
+    DB.salvar('reset_tokens');
 
     let enviado = false;
     try {
@@ -850,7 +850,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     usuario.password_hash = hashSenha(novaSenha);
     usuario.updated_at = new Date().toISOString();
     rt.used = 1;
-    DB.salvar();
+    DB.salvar(['users', 'reset_tokens']);
     _auditLog(usuario.id, 'redefinir_senha');
     logoutTodos(usuario.id);
     return { ok: true };
@@ -893,18 +893,18 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     if (!reg) throw { status: 400, error: 'Nenhum código ativo. Solicite um novo código.' };
     if (reg.attempts >= MAX_TENTATIVAS) {
       db.sms_codes = db.sms_codes.filter(c => c.id !== reg.id);
-      DB.salvar();
+      DB.salvar('sms_codes');
       throw { status: 400, error: 'Código bloqueado após 5 tentativas. Solicite um novo.' };
     }
     if (agoraMs() > reg.expires_at) {
       db.sms_codes = db.sms_codes.filter(c => c.id !== reg.id);
-      DB.salvar();
+      DB.salvar('sms_codes');
       throw { status: 400, error: 'Código expirado. Solicite um novo código.' };
     }
     if (code.length !== 6) throw { status: 400, error: 'Informe o código de 6 dígitos.' };
     if (reg.code !== code) {
       reg.attempts += 1;
-      DB.salvar();
+      DB.salvar('sms_codes');
       registrarFalhaLogin(ident);
       const restantes = MAX_TENTATIVAS - reg.attempts;
       throw { status: 400, error: 'Código incorreto.' + (restantes > 0 ? ' Tentativas restantes: ' + restantes + '.' : '') };
@@ -928,7 +928,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     usuario.password_hash = hashSenha(novaSenha);
     usuario.verified = 1;
     usuario.updated_at = new Date().toISOString();
-    DB.salvar();
+    DB.salvar(['users', 'sms_codes']);
 
     /* invalida todas as sessões antigas e abre uma nova para o usuário */
     logoutTodos(usuario.id);
@@ -1025,7 +1025,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
   function logoutTodos(userId) {
     var d = DB._d();
     d.sessions = (d.sessions || []).filter(function(s) { return s.user_id !== userId; });
-    DB.salvar();
+    DB.salvar('sessions');
   }
 
   return {
