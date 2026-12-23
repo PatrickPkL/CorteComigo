@@ -274,7 +274,11 @@ const _RPC_CACHE_PUBLICO = new Map([
   ['horariosDaLoja', 60000],
   ['galeriaDaLoja', 60000],
   ['reviewsDaLoja', 60000],
-  ['disponibilidade', 15000]
+  ['listarPlanos', 60000],
+  ['modoGratuito', 60000],
+  ['disponibilidade', 15000],
+  ['verificarHorarioLivre', 15000],
+  ['profissionalParaSlot', 15000]
 ]);
 const RPC_CACHE_MAX_ENTRADAS = _envInt('CC_RPC_CACHE_MAX_ENTRADAS', 400, 10, 10000);
 const RPC_CACHE_MAX_BYTES = _envInt('CC_RPC_CACHE_MAX_MB', 16, 1, 512) * 1024 * 1024;
