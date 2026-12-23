@@ -1364,9 +1364,148 @@ function _etagConfere(cabecalho, etag) {
   });
 }
 
+/* ---------------- boot: primeira visita sem tela de "inicializando" ----------------
+
+   A Hostinger encerra o processo Node depois de ~1 minuto sem requisições;
+   o próximo acesso paga o boot (normalmente < 2 s). Em vez de devolver um
+   texto "inicializando... recarregue", seguramos a própria requisição e
+   respondemos assim que `__CC_BOOT_READY` fica verdadeiro. Se o boot passar
+   de CC_BOOT_HOLD_MS, devolvemos uma página leve que se recarrega sozinha
+   quando /health informar ready:true (o visitante nunca precisa clicar em
+   recarregar). */
+
+const BOOT_HOLD_MS = _envInt('CC_BOOT_HOLD_MS', 8000, 0, 25000);
+const _bootEspera = new Set();
+
+const _BOOT_SCRIPT =
+  "var t=false;function p(){if(t)return;fetch('/health?boot=1',{cache:'no-store'})" +
+  ".then(function(r){return r.json()})" +
+  ".then(function(j){if(j&&j.ready){t=true;location.reload();return}setTimeout(p,400)})" +
+  ".catch(function(){setTimeout(p,800)})}p();";
+const _BOOT_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; connect-src 'self'; " +
+  "script-src 'sha256-" + crypto.createHash('sha256').update(_BOOT_SCRIPT).digest('base64') + "'; " +
+  "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+function paginaEsperaBoot() {
+  return '<!DOCTYPE html><html lang="pt-BR"><head><meta charset="UTF-8">' +
+    '<meta name="viewport" content="width=device-width,initial-scale=1">' +
+    '<meta name="robots" content="noindex"><title>Corte Comigo</title>' +
+    '<noscript><meta http-equiv="refresh" content="2"></noscript>' +
+    '<style>html,body{height:100%;margin:0}body{display:flex;align-items:center;' +
+    'justify-content:center;background:#14161B;color:#F2EEE4;font-family:system-ui,' +
+    '-apple-system,"Segoe UI",sans-serif}.cx{text-align:center;padding:24px}' +
+    '.brand{font-size:30px;font-weight:700;letter-spacing:-.02em}' +
+    '.brand span{color:#DCA94E}.sub{margin-top:10px;font-size:14px;color:#C1BAA7}' +
+    '.bar{width:170px;height:3px;margin:22px auto 0;border-radius:2px;background:#2A2F3A;overflow:hidden}' +
+    '.bar i{display:block;width:40%;height:100%;background:#DCA94E;border-radius:2px;' +
+    'animation:c 1.1s ease-in-out infinite}@keyframes c{0%{transform:translateX(-110%)}' +
+    '100%{transform:translateX(320%)}}</style></head><body><main class="cx">' +
+    '<div class="brand">Corte<span>Comigo</span></div>' +
+    '<div class="sub">Abrindo automaticamente…</div>' +
+    '<div class="bar"><i></i></div></main><script>' + _BOOT_SCRIPT + '</script></body></html>';
+}
+
+function responderErroBoot(res) {
+  res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end('Corte Comigo — erro de inicialização:\n\n' +
+    String(global.__CC_BOOT_ERROR) + '\n\nDetalhes em boot-error.log na raiz do app.');
+}
+
+/* Resposta quando o boot passou do tempo de espera (ou em pedidos que não
+   são navegação): navegação HTML recebe a página que recarrega sozinha;
+   API recebe JSON 503; assets recebem 503 curto. */
+function servirEsperaBoot(req, res, pathname) {
+  if (global.__CC_BOOT_READY) return processarRequisicao(req, res);
+  if (global.__CC_BOOT_ERROR) return responderErroBoot(res);
+  if (req.method === 'GET' && pathname === '/health') {
+    return json(res, 503, { ok: false, ready: false }, { 'Retry-After': '1' });
+  }
+  if (req.method === 'GET' && pathname === '/api/versao') {
+    return json(res, 200, VERSAO_BUILD, { 'Cache-Control': 'no-store' });
+  }
+  const aceitaHtml = String((req.headers && req.headers.accept) || '').indexOf('text/html') >= 0;
+  const navegacao = req.method === 'GET' && aceitaHtml &&
+    (pathname === '/' || pathname === '/index.html' || pathname.endsWith('.html') || !path.extname(pathname));
+  if (navegacao) {
+    const html = paginaEsperaBoot();
+    res.writeHead(503, headersPadrao({
+      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Length': Buffer.byteLength(html),
+      'Cache-Control': 'no-store',
+      'Retry-After': '2',
+      'Content-Security-Policy': _BOOT_CSP
+    }));
+    return res.end(html);
+  }
+  if (pathname.indexOf('/api/') === 0) {
+    return json(res, 503, { ok: false, error: 'Servidor iniciando. Tente novamente em instantes.' },
+      { 'Retry-After': '1' });
+  }
+  res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store', 'Retry-After': '1' });
+  return res.end(req.method === 'HEAD' ? undefined : 'Iniciando...');
+}
+
+function aguardarBoot(req, res, pathname) {
+  if (global.__CC_BOOT_ERROR) return responderErroBoot(res);
+  if (global.__CC_BOOT_READY) return processarRequisicao(req, res);
+  if (BOOT_HOLD_MS <= 0 || _bootEspera.size >= 1000) return servirEsperaBoot(req, res, pathname);
+  const item = { req: req, res: res, timer: null, encerrado: false };
+  item.liberar = function () {
+    if (item.encerrado) return;
+    item.encerrado = true;
+    clearTimeout(item.timer);
+    _bootEspera.delete(item);
+    if (res.writableEnded || res.destroyed) return;
+    if (global.__CC_BOOT_ERROR) return responderErroBoot(res);
+    if (!global.__CC_BOOT_READY) return servirEsperaBoot(req, res, pathname);
+    try { processarRequisicao(req, res); }
+    catch (e) {
+      console.error('[boot][espera]', e && (e.stack || e));
+      try {
+        if (!res.headersSent) res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+        res.end('Erro interno');
+      } catch (e2) { /* conexão já fechada */ }
+    }
+  };
+  res.once('close', function () {
+    if (item.encerrado || res.writableEnded) return;
+    item.encerrado = true;
+    clearTimeout(item.timer);
+    _bootEspera.delete(item);
+  });
+  item.timer = setTimeout(function () {
+    if (item.encerrado) return;
+    item.encerrado = true;
+    _bootEspera.delete(item);
+    if (res.writableEnded || res.destroyed) return;
+    try { servirEsperaBoot(req, res, pathname); }
+    catch (e) {
+      console.error('[boot][espera]', e && (e.stack || e));
+      try { if (!res.writableEnded) { res.writeHead(503, { 'Cache-Control': 'no-store' }); res.end(); } } catch (e2) {}
+    }
+  }, BOOT_HOLD_MS);
+  if (item.timer.unref) item.timer.unref();
+  _bootEspera.add(item);
+}
+
+function liberarEsperaBoot() {
+  if (!_bootEspera.size) return;
+  const lista = Array.from(_bootEspera);
+  for (const item of lista) {
+    try { item.liberar(); }
+    catch (e) { console.error('[boot][espera]', e && (e.stack || e)); }
+  }
+}
+
+function marcarBootErro(mensagem) {
+  global.__CC_BOOT_ERROR = mensagem;
+  liberarEsperaBoot();
+}
+
 /* ---------------- servidor ---------------- */
 
-const server = http.createServer((req, res) => {
+function processarRequisicao(req, res) {
   const url = new URL(req.url, 'http://localhost');
   const pathname = url.pathname;
   try {
@@ -1375,17 +1514,20 @@ const server = http.createServer((req, res) => {
   } catch (e) { /* métricas são opcionais */ }
 
   /* Durante o boot o servidor JÁ escuta (Hostinger exige listen() rápido).
-     Antes de pronto: responde 503 "inicializando". Se o boot falhou,
-     responde com o MOTIVO no corpo (a app fica viva só para diagnóstico;
-     em produção ela nunca serve a aplicação nesse estado). */
-  if (global.__CC_BOOT_ERROR) {
-    res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
-    return res.end('Corte Comigo — erro de inicialização:\n\n' +
-      String(global.__CC_BOOT_ERROR) + '\n\nDetalhes em boot-error.log na raiz do app.');
-  }
+     /health e /api/versao respondem na hora (monitoramento/deploy); as
+     demais requisições aguardam o boot terminar em vez de mostrar um aviso.
+     Se o boot falhou, responde com o MOTIVO no corpo (a app fica viva só
+     para diagnóstico; em produção ela nunca serve a aplicação nesse estado). */
   if (!global.__CC_BOOT_READY) {
-    res.writeHead(503, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
-    return res.end('Corte Comigo inicializando... recarregue em instantes.');
+    if (req.method === 'GET' && pathname === '/health') {
+      return json(res, 503, { ok: false, ready: false },
+        { 'Retry-After': global.__CC_BOOT_ERROR ? '2' : '1' });
+    }
+    if (req.method === 'GET' && pathname === '/api/versao') {
+      return json(res, 200, VERSAO_BUILD, { 'Cache-Control': 'no-store' });
+    }
+    if (global.__CC_BOOT_ERROR) return responderErroBoot(res);
+    return aguardarBoot(req, res, pathname);
   }
 
   if (req.method === 'GET' && pathname === '/health') {
@@ -1398,7 +1540,7 @@ const server = http.createServer((req, res) => {
       } catch (e) { ok = false; }
       /* resposta mínima — sem versão/stack/nome de servidor.
          Inclui estado do sync e métricas de processo (sem dados sensíveis). */
-      const corpo = { ok };
+      const corpo = { ok, ready: true };
       try {
         if (global.DB && typeof global.DB.statusSync === 'function') corpo.sync = global.DB.statusSync();
       } catch (e) { /* opcional */ }
@@ -1447,7 +1589,9 @@ const server = http.createServer((req, res) => {
   if (req.method === 'GET' || req.method === 'HEAD') return servirEstatico(req, res, url);
   res.writeHead(405);
   res.end('Método não permitido');
-});
+}
+
+const server = http.createServer(processarRequisicao);
 
 /* Endurecimento do servidor HTTP (uso profissional):
    - keepAliveTimeout > headersTimeout evita 502 intermitente atrás de proxy;
@@ -1551,11 +1695,59 @@ function pararJobs() {
   for (const j of _jobs) { try { j.parar(); } catch (e) { /* opcional */ } }
 }
 
+/* Auto-ping para manter o processo acordado na Hostinger. A plataforma
+   encerra o app após ~1 min sem requisições; o cron externo (GitHub Actions)
+   é irregular, então o próprio app chama /health no domínio público a cada
+   CC_KEEPALIVE_MS (padrão 15000 ms; 0 desliga). Só roda com banco remoto
+   (produção) para nunca acordar o site a partir do ambiente local. Se o
+   ping falhar, é silencioso: a retenção de requisição no boot + página de
+   espera automática continuam cobrindo qualquer cold start. */
+function iniciarKeepAliveProprio() {
+  if (!bancoRemoto()) return;
+  const msEnv = Number(process.env.CC_KEEPALIVE_MS);
+  const intervalo = Number.isFinite(msEnv) && msEnv >= 0 ? msEnv : 15000;
+  if (intervalo <= 0) return;
+  let base = String(process.env.CC_KEEPALIVE_URL || '').trim();
+  if (!base) {
+    const appUrl = String(process.env.APP_URL || '').trim();
+    if (/^https?:\/\//i.test(appUrl)) {
+      try {
+        const h = new URL(appUrl).hostname;
+        if (!(h === '127.0.0.1' || h === 'localhost' || h === '::1')) base = appUrl;
+      } catch (e) { /* APP_URL inválida */ }
+    }
+  }
+  if (!base) base = 'https://www.cortecomigo.shop';
+  let url;
+  try { url = new URL('/health?keepalive=1&self=1', base); } catch (e) { return; }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return;
+  const mod = url.protocol === 'http:' ? require('http') : require('https');
+  console.log('[keepalive] auto-ping a cada ' + intervalo + 'ms em ' + url.origin + '/health');
+  agendarJob('keepalive', function () {
+    return new Promise(function (resolve) {
+      let fim = false;
+      function terminar() { if (fim) return; fim = true; resolve(); }
+      try {
+        const req = mod.get(url, {
+          headers: { 'User-Agent': 'CorteComigo-SelfKeepalive/1', 'Accept': 'application/json' }
+        }, function (resp) {
+          resp.resume();
+          resp.on('end', terminar);
+          resp.on('error', terminar);
+        });
+        req.setTimeout(10000, function () { try { req.destroy(); } catch (e) {} terminar(); });
+        req.on('error', terminar);
+      } catch (e) { terminar(); }
+    });
+  }, Math.max(5000, intervalo));
+}
+
 (async function iniciar() {
   /* LISTEN IMEDIATO: a Hostinger mata o processo se listen() não vier em
      ~3 segundos. O boot (migrações + carga do banco) demora mais que isso,
-     então escutamos já, com o handler respondendo "inicializando..." e o
-     suporte a responder a APP só depois de `__CC_BOOT_READY=true`. */
+     então escutamos já; até `__CC_BOOT_READY=true` as requisições ficam
+     retidas por alguns instantes (aguardarBoot) e são respondidas assim que
+     o app fica pronto, sem tela de "inicializando". */
   server.listen(PORTA, () => {
     console.log('  [boot] servidor escutando na porta ' + PORTA + ' (aguardando boot...)');
   });
@@ -1581,7 +1773,7 @@ function pararJobs() {
       console.error('[boot] PostgreSQL inacessível. ' + urlInfo);
       console.error('[boot] No servidor, configure DATABASE_URL apontando para um PostgreSQL acessível (ex.: servidor do próprio plano, Supabase ou Neon).');
       escreverBootErro('PostgreSQL inacessível no servidor.', urlInfo);
-      global.__CC_BOOT_ERROR = 'PostgreSQL inacessível. ' + urlInfo;
+      marcarBootErro('PostgreSQL inacessível. ' + urlInfo);
       return; /* mantém o processo vivo só para devolver o erro via HTTP */
     }
   }
@@ -1627,7 +1819,7 @@ function pararJobs() {
       console.error('[migrate] falha ao aplicar migrações:', (e && (e.message || e)) || e);
       escreverBootErro('Falha ao aplicar as migrações no PostgreSQL:',
         (e && e.stack) || (e && (e.message || e)) || e);
-      global.__CC_BOOT_ERROR = 'Falha ao aplicar as migrações: ' + ((e && (e.message || e)) || e);
+      marcarBootErro('Falha ao aplicar as migrações: ' + ((e && (e.message || e)) || e));
       return;
     }
   }
@@ -1638,7 +1830,7 @@ function pararJobs() {
   } catch (e) {
     console.error('[boot] Falha ao carregar o banco de dados:', e);
     escreverBootErro('Falha ao carregar o banco de dados (boot.init):', (e && e.stack) || (e && (e.message || e)) || e);
-    global.__CC_BOOT_ERROR = 'Falha ao carregar o banco de dados: ' + ((e && ((e.message || e))) || e);
+    marcarBootErro('Falha ao carregar o banco de dados: ' + ((e && ((e.message || e))) || e));
     return;
   }
 
@@ -1646,7 +1838,9 @@ function pararJobs() {
      paralelo e NUNCA podem segurar o boot. (Antes, Bot.start() vinha
      antes do flag; se ele travasse, ficava "inicializando..." para sempre.) */
   global.__CC_BOOT_READY = true;
+  liberarEsperaBoot();
   try { fs.writeFileSync(path.join(__dirname, 'boot-error.log'), ''); } catch (e) { /* opcional */ }
+  iniciarKeepAliveProprio();
 
   /* Vigia: se algo segurar o boot, registra para diagnóstico em boot-error.log */
   setInterval(() => {

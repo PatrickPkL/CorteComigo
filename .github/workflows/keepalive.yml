@@ -1,12 +1,11 @@
 name: Manter o site acordado
 
-# A Hostinger encerra o processo Node depois de um periodo sem visitas e o
-# proximo acesso paga o boot (a tela "Preparando o Corte Comigo..."). Este
-# ping periodico mantem a aplicacao quente, para o visitante abrir na hora.
-#
-# Dois horarios defasados reduzem a chance de um atraso do agendador do
-# GitHub deixar a aplicacao dormir. Repositorios publicos nao consomem
-# minutos de Actions.
+# A Hostinger encerra o processo Node depois de ~1 minuto sem visitas e o
+# proximo acesso paga o boot. O proprio app se mantem acordado com um
+# auto-ping em /health a cada 15s (CC_KEEPALIVE_MS); este workflow e um
+# reforco externo caso o auto-ping falhe. Dois horarios defasados reduzem a
+# chance de um atraso do agendador do GitHub. Repositorios publicos nao
+# consomem minutos de Actions.
 
 on:
   push:
@@ -30,6 +29,6 @@ jobs:
     steps:
       - name: Acordar o app (/health)
         run: |
-          curl -fsS --max-time 25 --retry 1 \
+          curl -fsS --max-time 25 --retry 3 --retry-delay 2 \
             "https://www.cortecomigo.shop/health?keepalive=1" > /dev/null \
             && echo "app acordado"
