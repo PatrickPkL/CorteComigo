@@ -47,6 +47,17 @@ window.DB = (function () {
   var _versoes = {};          // versão por coleção (invalida índices de memória)
   var _rev = 0;               // revisão global: sobe a cada salvar() (invalida caches)
 
+  /* Recarga de configuração direto do PostgreSQL (sem reiniciar) */
+  var _recarregandoConfig = null;
+  var _configStatus = {
+    ultimaEm: null,
+    ultimaOkEm: null,
+    ultimoErroEm: null,
+    ultimoErro: null,
+    alteracoes: null,
+    pulou: false
+  };
+
   /* ---------------- helpers de data (hora local, mata DT-11) ---------------- */
 
   function pad2(n) { return String(n).padStart(2, '0'); }
@@ -189,6 +200,182 @@ window.DB = (function () {
     _versoes[colecao] = (_versoes[colecao] || 0) + 1;
   }
 
+  /* ---------------- recarga de configuração a partir do PostgreSQL ----------------
+     Permite alterar direto no banco (hPanel/SQL) sem reiniciar o site:
+       - platform_settings e plans: recarregados inteiros;
+       - users: apenas free_access, discount_percent e discount_updated_at.
+     Antes de aplicar, espera o sync drenar e aborta se a memória mudou
+     durante a leitura (rev diferente) — nunca sobrescreve escrita pendente. */
+
+  const CONFIG_COLECOES = ['platform_settings', 'plans'];
+  const USERS_CONFIG_COLS = ['free_access', 'discount_percent', 'discount_updated_at'];
+
+  function _normalizarConfigUser(r) {
+    return {
+      free_access: r.free_access ? 1 : 0,
+      discount_percent: r.discount_percent == null ? 0 : Number(r.discount_percent),
+      discount_updated_at: pg_map.toMemDate(r.discount_updated_at, 'iso')
+    };
+  }
+
+  function _syncOcioso() {
+    try {
+      const st = Sync.status();
+      return !st.emAndamento && !st.filaPendente && !(st.colecoesComErro && st.colecoesComErro.length);
+    } catch (e) { return false; }
+  }
+
+  function _aplicarColecaoConfig(colecao, rowsPg) {
+    const m = pg_map.BY_COLECAO[colecao];
+    if (!m) return 0;
+    const novas = rowsPg.map(r => m.toMem(r));
+    const antes = db[colecao] || [];
+    const mapAntes = new Map();
+    for (const r of antes) mapAntes.set(_keyOf(m, r), r);
+    const mapNovas = new Map();
+    for (const r of novas) mapNovas.set(_keyOf(m, r), r);
+
+    let alteracoes = 0;
+    for (const [k, r] of mapNovas) {
+      const a = mapAntes.get(k);
+      if (!a || !_linhasIguais(a, r)) alteracoes++;
+    }
+    for (const k of mapAntes.keys()) if (!mapNovas.has(k)) alteracoes++;
+
+    db[colecao] = novas;
+    const orig = new Map();
+    for (const r of novas) orig.set(_keyOf(m, r), _deep(r));
+    _orig[colecao] = orig;
+    return alteracoes;
+  }
+
+  function _aplicarUsersConfig(rowsPg) {
+    const m = pg_map.BY_COLECAO.users;
+    const porId = new Map();
+    for (const r of rowsPg) porId.set(String(r.id), r);
+    const atuais = db.users || [];
+    const orig = _orig.users || new Map();
+    let alteracoes = 0;
+
+    for (const u of atuais) {
+      const r = porId.get(String(u.id));
+      if (!r) continue; /* linha criada/removida direto no banco: não mexe aqui */
+      const origRow = orig.get(_keyOf(m, u));
+      if (!origRow) continue;
+      const novos = _normalizarConfigUser(r);
+      for (const c of USERS_CONFIG_COLS) {
+        /* Só aplica se a memória está igual ao _orig (sem alteração local
+           pendente naquele campo). */
+        if (!_campoIgual(u[c], origRow[c])) continue;
+        if (!_campoIgual(u[c], novos[c])) {
+          u[c] = novos[c];
+          origRow[c] = novos[c];
+          alteracoes++;
+        }
+      }
+    }
+    return alteracoes;
+  }
+
+  async function _executarRecargaConfig() {
+    _configStatus.ultimaEm = new Date().toISOString();
+    _configStatus.pulou = false;
+    try {
+      /* Barreira: espera o sync drenar e confirma que nada mudou na memória
+         durante o flush. Se mudou, repete (até 3 tentativas). Em operação
+         normal (sync ocioso) nem chama flush(), evitando varredura extra. */
+      let revAlvo = 0;
+      for (let tentativa = 0; tentativa < 3; tentativa++) {
+        revAlvo = _rev;
+        if (!_syncOcioso()) {
+          const fl = await Sync.flush({ timeoutMs: 5000 });
+          const errosRelevantes = ((fl && fl.erros) || []).filter(e =>
+            e && (e.colecao === 'users' || CONFIG_COLECOES.indexOf(e.colecao) >= 0));
+          if (!fl || (fl.ok === false && (fl.timeout || errosRelevantes.length))) {
+            const detalhe = fl && fl.timeout
+              ? 'timeout aguardando sync'
+              : 'sync com erro em configuração: ' + JSON.stringify(errosRelevantes);
+            throw new Error(detalhe);
+          }
+        }
+        if (_rev === revAlvo) break;
+        if (tentativa === 2) {
+          _configStatus.pulou = true;
+          _configStatus.ultimaOkEm = new Date().toISOString();
+          _configStatus.alteracoes = 0;
+          return { ok: true, pulou: true, alteracoes: 0, motivo: 'escritas em andamento; recarga adiada' };
+        }
+      }
+
+      const lidos = await asAdmin(async (trx) => {
+        const out = {};
+        for (const col of CONFIG_COLECOES) {
+          const m = pg_map.BY_COLECAO[col];
+          out[col] = await trx(m.tabela).select('*');
+        }
+        out.users = await trx('users').select('id').select(USERS_CONFIG_COLS);
+        return out;
+      });
+
+      if (_rev !== revAlvo) {
+        _configStatus.pulou = true;
+        _configStatus.ultimaOkEm = new Date().toISOString();
+        _configStatus.alteracoes = 0;
+        return { ok: true, pulou: true, alteracoes: 0, motivo: 'escrita em andamento; recarga adiada' };
+      }
+
+      /* Aplicação síncrona (sem await): nenhuma requisição altera a memória
+         no meio do swap. */
+      const porColecao = {};
+      let total = 0;
+      for (const col of CONFIG_COLECOES) {
+        porColecao[col] = _aplicarColecaoConfig(col, lidos[col]);
+        total += porColecao[col];
+      }
+      porColecao.users = _aplicarUsersConfig(lidos.users);
+      total += porColecao.users;
+
+      if (total > 0) {
+        _rev++;
+        for (const col of CONFIG_COLECOES.concat(['users'])) {
+          if (porColecao[col] > 0) _versoes[col] = (_versoes[col] || 0) + 1;
+        }
+      }
+
+      _configStatus.ultimaOkEm = new Date().toISOString();
+      _configStatus.ultimoErroEm = null;
+      _configStatus.ultimoErro = null;
+      _configStatus.alteracoes = total;
+      return { ok: true, alteracoes: total, porColecao, rev: _rev };
+    } catch (e) {
+      const msg = (e && (e.message || e.code)) || String(e);
+      _configStatus.ultimoErroEm = new Date().toISOString();
+      _configStatus.ultimoErro = msg;
+      return { ok: false, erro: msg };
+    }
+  }
+
+  /* Single-flight: chamadas simultâneas (job + endpoint) compartilham a
+     mesma execução. Nunca lança: devolve { ok, alteracoes, ... } ou { ok:false, erro }. */
+  function recarregarConfig() {
+    if (!_loaded) return Promise.resolve({ ok: false, erro: 'espelho ainda não carregado' });
+    if (_recarregandoConfig) return _recarregandoConfig;
+    _recarregandoConfig = _executarRecargaConfig().finally(() => { _recarregandoConfig = null; });
+    return _recarregandoConfig;
+  }
+
+  function statusConfig() {
+    return {
+      emAndamento: !!_recarregandoConfig,
+      ultimaEm: _configStatus.ultimaEm,
+      ultimaOkEm: _configStatus.ultimaOkEm,
+      ultimoErroEm: _configStatus.ultimoErroEm,
+      ultimoErro: _configStatus.ultimoErro,
+      alteracoes: _configStatus.alteracoes,
+      pulou: _configStatus.pulou
+    };
+  }
+
   /* ---------------- carga do PostgreSQL ---------------- */
 
   async function init() {
@@ -291,6 +478,11 @@ window.DB = (function () {
     /* write-through / shutdown / observabilidade */
     flush: (opts) => Sync.flush(opts),
     statusSync: () => Sync.status(),
+
+    /* recarga de configuração direto do PostgreSQL (plans,
+       platform_settings e free_access/desconto de users) */
+    recarregarConfig,
+    statusConfig,
 
     /* contrato interno com backend/sync.js */
     snapshotParaSync,

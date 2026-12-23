@@ -754,6 +754,25 @@ function handleSuperAdmin(req, res, pathname, url) {
     }).catch(e => json(res, 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
   }
 
+  /* POST /api/super-admin/reload-config — relê do PostgreSQL as tabelas de
+     configuração (plans, platform_settings e free_access/desconto de users)
+     sem reiniciar o app. O mesmo acontece automaticamente a cada
+     CC_CONFIG_RELOAD_MS (padrão 20s). */
+  if (rota === 'reload-config' && !idParam && req.method === 'POST') {
+    return void (async () => {
+      try {
+        if (!global.DB || typeof global.DB.recarregarConfig !== 'function') {
+          json(res, 500, { ok: false, error: 'Recarga de configuração não disponível.' });
+          return;
+        }
+        const r = await global.DB.recarregarConfig();
+        json(res, r && r.ok ? 200 : 503, { ok: !!(r && r.ok), data: r });
+      } catch (e) {
+        json(res, 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' });
+      }
+    })();
+  }
+
   /* GET /api/super-admin/planos — planos e preços */
   if (rota === 'planos' && !idParam && req.method === 'GET') {
     try { const r = API.saListarPlanos(); json(res, 200, { ok: true, data: r }); }
@@ -1323,6 +1342,9 @@ const server = http.createServer((req, res) => {
         if (global.DB && typeof global.DB.statusSync === 'function') corpo.sync = global.DB.statusSync();
       } catch (e) { /* opcional */ }
       try {
+        if (global.DB && typeof global.DB.statusConfig === 'function') corpo.config = global.DB.statusConfig();
+      } catch (e) { /* opcional */ }
+      try {
         const m = require('./backend/metrics').snapshot();
         corpo.uptimeS = m.uptimeS;
         corpo.rssMB = m.rssMB;
@@ -1592,6 +1614,26 @@ function pararJobs() {
       }
     }
     agendarJob('relatorios', garantirRelatoriosDiarios, 10 * 60 * 1000);
+  }
+
+  /* Recarga automática das tabelas de configuração direto do PostgreSQL:
+     alterações feitas no banco (hPanel/SQL) em plans, platform_settings e
+     free_access/discount_percent de users passam a valer sem reiniciar.
+     Intervalo por CC_CONFIG_RELOAD_MS (padrão 20000 ms; 0 desliga). */
+  {
+    const _msEnv = Number(process.env.CC_CONFIG_RELOAD_MS);
+    const intervaloMs = Number.isFinite(_msEnv) && _msEnv >= 0 ? _msEnv : 20 * 1000;
+    if (intervaloMs > 0 && global.DB && typeof global.DB.recarregarConfig === 'function') {
+      async function recarregarConfigBanco() {
+        const r = await global.DB.recarregarConfig();
+        if (r && r.ok && r.alteracoes > 0) {
+          console.log('[config] recarga do banco aplicou ' + r.alteracoes + ' alteração(ões)');
+        } else if (r && !r.ok) {
+          console.error('[config][job] ' + (r.erro || 'falha na recarga'));
+        }
+      }
+      agendarJob('config-reload', recarregarConfigBanco, intervaloMs);
+    }
   }
 
   /* Job de lembretes por e-mail (Gmail): envia 1 dia antes e no dia do

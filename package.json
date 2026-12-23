@@ -16,6 +16,7 @@
         "db:stop": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/stop-db.ps1",
         "test:sync": "node scripts/test-sync-consistency.js",
         "test:chaos": "node scripts/test-sync-chaos.js",
+        "test:config": "node scripts/test-config-reload.js",
         "seed:10k": "node scripts/seed-10k.js",
         "soak": "node scripts/soak.js"
     },
