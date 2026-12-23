@@ -15,6 +15,19 @@ window.Auth = (function () {
   var MailQueue = require('./mailqueue');
   var IDX = require('./idx');
 
+  /* Contexto HTTP por requisição (AsyncLocalStorage). Mantém o fallback
+     para as globais antigas, usadas por scripts/testes fora do servidor. */
+  var HttpCtx = null;
+  try { HttpCtx = require('./httpctx'); } catch (e) { HttpCtx = null; }
+  function _ctxHttp() {
+    if (HttpCtx) {
+      var s = HttpCtx.obter();
+      if (s) return s;
+    }
+    if (window.__CC_HTTP) return { token: window.__CC_REQUEST_TOKEN || null, http: true };
+    return null;
+  }
+
   /* Audit log: api.js define _auditLog e o expõe em window.API._auditLog.
      Este arquivo chamava um `_auditLog` solto (variável livre, inexistente
      no escopo) em loginComSenha / alterarSenha / redefinirSenha /
@@ -201,8 +214,9 @@ function usuarioComSenhaPorIdentidade(db, ident) {
 
   function usuarioAtual() {
     // em contexto HTTP o token vem SEMPRE da requisição (header x-cc-token)
-    const token = window.__CC_HTTP
-      ? (window.__CC_REQUEST_TOKEN || null)
+    const ctxHttp = _ctxHttp();
+    const token = ctxHttp
+      ? (ctxHttp.token || null)
       : localStorage.getItem('token');
     if (!token) return null;
     const db = DB._d();
@@ -265,8 +279,9 @@ function usuarioComSenhaPorIdentidade(db, ident) {
 
   function logout(tokenAtual) {
     const db = DB._d();
-    const token = tokenAtual || (window.__CC_HTTP
-      ? (window.__CC_REQUEST_TOKEN || null)
+    const ctxHttp = _ctxHttp();
+    const token = tokenAtual || (ctxHttp
+      ? (ctxHttp.token || null)
       : localStorage.getItem('token'));
     // RF-008: invalida somente o token atual
     db.sessions = db.sessions.filter(s => s.token !== token);

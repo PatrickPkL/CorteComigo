@@ -179,6 +179,60 @@ function _errosDaPassada() {
   });
 }
 
+/* Escreve as coleções coletadas na passada.
+   - 1 coleção: caminho antigo (um único _writeCol/transação), sem overhead.
+   - 2+ coleções: uma única transação com SAVEPOINT por coleção. Antes cada
+     coleção abria BEGIN/COMMIT próprio (um flush WAL por coleção no banco
+     remoto); agora há um só commit. O SAVEPOINT mantém o isolamento de
+     falhas: se uma coleção falhar, só ela é revertida e entra em backoff;
+     as demais seguem e são confirmadas no commit. */
+async function _writeLote(trabalhos) {
+  const resultados = new Array(trabalhos.length);
+  for (let i = 0; i < trabalhos.length; i++) resultados[i] = null;
+  if (!trabalhos.length) return resultados;
+
+  if (trabalhos.length === 1) {
+    try {
+      await _writeCol(trabalhos[0].m, trabalhos[0].snap);
+      resultados[0] = { ok: true };
+    } catch (e) {
+      resultados[0] = { ok: false, erro: e };
+    }
+    return resultados;
+  }
+
+  /* Resultados parciais dentro da transação: só valem depois do COMMIT.
+     Se o COMMIT falhar (conexão caiu no meio, constraint adiada etc.),
+     nenhuma coleção pode ser confirmada no espelho como persistida. */
+  const parciais = new Array(trabalhos.length);
+  for (let i = 0; i < trabalhos.length; i++) parciais[i] = null;
+  try {
+    await asAdmin(async function (trx) {
+      for (let i = 0; i < trabalhos.length; i++) {
+        const t = trabalhos[i];
+        const sp = 'cc_sync_' + i;
+        try {
+          await trx.raw('SAVEPOINT ' + sp);
+          await _writeColTrx(trx, t.m, t.snap);
+          parciais[i] = { ok: true };
+        } catch (e) {
+          try { await trx.raw('ROLLBACK TO SAVEPOINT ' + sp); } catch (e2) { /* conexão caiu */ }
+          parciais[i] = { ok: false, erro: e };
+        }
+      }
+    });
+    for (let i = 0; i < trabalhos.length; i++) {
+      resultados[i] = parciais[i] || { ok: false, erro: new Error('transação não confirmou a escrita') };
+    }
+  } catch (e) {
+    /* falha de transação (conexão/BEGIN/COMMIT): nada do lote foi confirmado. */
+    for (let i = 0; i < trabalhos.length; i++) {
+      resultados[i] = { ok: false, erro: e };
+    }
+  }
+  return resultados;
+}
+
 async function _passada() {
   /* Libera a marca ANTES de iterar: escritas que ocorrerem durante a
      passada agendam a próxima, em vez de ficarem pendentes sem fila. */
@@ -191,6 +245,22 @@ async function _passada() {
   let houveFalha = false;
   let processadas = 0;
 
+  function registrarFalha(m, e) {
+    houveFalha = true;
+    const anterior = _errosPorColecao[m.colecao] || { tentativas: 0 };
+    const tentativas = anterior.tentativas + 1;
+    const espera = Math.min(RETRY_BASE_MS * Math.pow(2, tentativas - 1), RETRY_MAX_MS);
+    const msg = (e && (e.message || e.code)) || (e && String(e)) || String(e);
+    _errosPorColecao[m.colecao] = {
+      tentativas,
+      proximaTentativaEm: Date.now() + espera,
+      ultimoErro: msg
+    };
+    _ultimoErro = { colecao: m.colecao, mensagem: msg, em: new Date().toISOString(), tentativas };
+    console.error('[db][sync] falha persistindo coleção "' + m.colecao + '" (tentativa ' +
+      tentativas + ', retry em ' + espera + 'ms): ' + msg);
+  }
+
   try {
     /* Só percorre coleções realmente alteradas desde o último sync. Antes
        toda escrita varria as 31 tabelas (e o snapshot de cada uma) mesmo
@@ -200,6 +270,10 @@ async function _passada() {
       if (typeof DB.colecoesSujas === 'function') sujas = new Set(DB.colecoesSujas());
     } catch (e) { sujas = null; }
 
+    /* 1ª fase: tira os snapshots (síncrono no espelho, com yield entre
+       lotes grandes). Escritas que chegarem depois entram na próxima
+       passada porque _sujaRev fica com rev maior que snap.rev. */
+    const trabalhos = [];
     for (const m of pg_map.MAP) {
       const est = _errosPorColecao[m.colecao];
       if (sujas && !sujas.has(m.colecao) && !est) continue;
@@ -212,30 +286,33 @@ async function _passada() {
         if (!snap || (!snap.upsert.length && !snap.removed.length)) {
           if (est) delete _errosPorColecao[m.colecao];
           try { if (typeof DB.limparSuja === 'function') DB.limparSuja(m.colecao, revAntes); } catch (e) { /* opcional */ }
-          continue;
+        } else {
+          trabalhos.push({ m: m, snap: snap });
         }
-        await _writeCol(m, snap);
-        DB.confirmarSync(m.colecao, snap.rev, snap.upsert, snap.removed);
-        if (est) delete _errosPorColecao[m.colecao];
-        processadas++;
       } catch (e) {
-        houveFalha = true;
-        const anterior = _errosPorColecao[m.colecao] || { tentativas: 0 };
-        const tentativas = anterior.tentativas + 1;
-        const espera = Math.min(RETRY_BASE_MS * Math.pow(2, tentativas - 1), RETRY_MAX_MS);
-        const msg = (e && (e.message || e.code)) || String(e);
-        _errosPorColecao[m.colecao] = {
-          tentativas,
-          proximaTentativaEm: Date.now() + espera,
-          ultimoErro: msg
-        };
-        _ultimoErro = { colecao: m.colecao, mensagem: msg, em: new Date().toISOString(), tentativas };
-        console.error('[db][sync] falha persistindo coleção "' + m.colecao + '" (tentativa ' +
-          tentativas + ', retry em ' + espera + 'ms): ' + msg);
-        _agendarRetry();
+        registrarFalha(m, e);
       }
       /* respira entre coleções com trabalho para não segurar o event loop */
       await _tick();
+    }
+
+    /* 2ª fase: grava tudo (1 transação quando há várias coleções) e só
+       confirma no espelho o que o commit realmente persistiu. */
+    const resultados = await _writeLote(trabalhos);
+    for (let i = 0; i < trabalhos.length; i++) {
+      const t = trabalhos[i];
+      const r = resultados[i];
+      if (r && r.ok) {
+        try {
+          DB.confirmarSync(t.m.colecao, t.snap.rev, t.snap.upsert, t.snap.removed);
+          delete _errosPorColecao[t.m.colecao];
+          processadas++;
+        } catch (e) {
+          registrarFalha(t.m, e);
+        }
+      } else {
+        registrarFalha(t.m, r && r.erro);
+      }
     }
     if (!houveFalha) _ultimoOkEm = new Date().toISOString();
   } finally {

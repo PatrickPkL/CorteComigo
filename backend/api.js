@@ -78,23 +78,98 @@ window.API = (function () {
      faziam 200 buscas em professionals/clients/barbershops e 200 filtros
      em appointment_services; o catálogo repetia o mesmo para cada loja.
      Nada é guardado entre chamadas, então não há risco de índice velho. */
+  let _ctxAgCache = null;
+  let _ctxAgDb = null;
+  let _ctxAgRev = -1;
+  let _ctxAgRefs = null;
+  let _ctxAgLens = null;
+  const _CTX_AG_COLECOES = ['professionals', 'clients', 'barbershops', 'appointment_services'];
   function _ctxAgendamentos(db) {
-    return {
+    const rev = (typeof DB.revDados === 'function') ? DB.revDados() : DB.rev();
+    let valido = !!(_ctxAgCache && _ctxAgDb === db && _ctxAgRev === rev && _ctxAgRefs && _ctxAgLens);
+    if (valido) {
+      for (let i = 0; i < _CTX_AG_COLECOES.length; i++) {
+        const c = _CTX_AG_COLECOES[i];
+        const arr = db[c] || [];
+        if (_ctxAgRefs[c] !== arr || _ctxAgLens[c] !== arr.length) { valido = false; break; }
+      }
+    }
+    if (valido) return _ctxAgCache;
+    const ctx = {
       db: db,
       profPorId: _um(db.professionals, 'id'),
       cliPorId: _um(db.clients, 'id'),
       lojaPorId: _um(db.barbershops, 'id'),
       itensPorAg: _idxStr(db.appointment_services, 'appointment_id')
     };
+    _ctxAgCache = ctx;
+    _ctxAgDb = db;
+    _ctxAgRev = rev;
+    _ctxAgRefs = {};
+    _ctxAgLens = {};
+    for (let i = 0; i < _CTX_AG_COLECOES.length; i++) {
+      const c = _CTX_AG_COLECOES[i];
+      const arr = db[c] || [];
+      _ctxAgRefs[c] = arr;
+      _ctxAgLens[c] = arr.length;
+    }
+    return ctx;
   }
 
+  /* Contexto de leitura pública reutilizado enquanto os dados públicos não
+     mudam (DB.revDados() + referências/tamanhos das coleções). Antes cada
+     chamada (listarLojasPublicas, paginaPublica, buscar, disponibilidade...)
+     reconstruía os mesmos Mapas varrendo reviews/appointments/services. Agora
+     os índices são construídos uma vez por versão e compartilhados entre os
+     métodos; edições in-place continuam visíveis porque os Mapas apontam
+     para os mesmos objetos, e qualquer inserção/remoção/escrita invalida. */
+  let _ctxLojasCache = null;
+  let _ctxLojasDb = null;
+  let _ctxLojasRev = -1;
+  let _ctxLojasRefs = null;
+  let _ctxLojasLens = null;
+  const _CTX_LOJAS_COLECOES = [
+    'barbershops', 'services', 'professionals', 'professional_services',
+    'working_hours', 'schedule_exceptions', 'appointments', 'reviews',
+    'gallery_images'
+  ];
   function _ctxLojas(db) {
-    return {
+    const rev = (typeof DB.revDados === 'function') ? DB.revDados() : DB.rev();
+    let valido = !!(_ctxLojasCache && _ctxLojasDb === db && _ctxLojasRev === rev && _ctxLojasRefs && _ctxLojasLens);
+    if (valido) {
+      for (let i = 0; i < _CTX_LOJAS_COLECOES.length; i++) {
+        const c = _CTX_LOJAS_COLECOES[i];
+        const arr = db[c] || [];
+        if (_ctxLojasRefs[c] !== arr || _ctxLojasLens[c] !== arr.length) { valido = false; break; }
+      }
+    }
+    if (valido) return _ctxLojasCache;
+
+    const ctx = {
       db: db,
       reviewsPorLoja: _idxStr(db.reviews, 'barbershop_id'),
       agsPorLoja: _idxStr(db.appointments, 'barbershop_id'),
-      servicosPorLoja: _idxStr(db.services, 'barbershop_id')
+      servicosPorLoja: _idxStr(db.services, 'barbershop_id'),
+      profsPorLoja: _idxStr(db.professionals, 'barbershop_id'),
+      psPorProf: _idx(db.professional_services, 'professional_id'),
+      svcPorId: _um(db.services, 'id'),
+      lojaPorId: _um(db.barbershops, 'id'),
+      horasPorLoja: _idxStr(db.working_hours, 'barbershop_id'),
+      galeriaPorLoja: _idxStr(db.gallery_images, 'barbershop_id'),
+      excecoesPorLoja: _idxStr(db.schedule_exceptions, 'barbershop_id')
     };
+    _ctxLojasCache = ctx;
+    _ctxLojasDb = db;
+    _ctxLojasRev = rev;
+    _ctxLojasRefs = {};
+    _ctxLojasLens = {};
+    for (let i = 0; i < _CTX_LOJAS_COLECOES.length; i++) {
+      const c = _CTX_LOJAS_COLECOES[i];
+      const arr = db[c] || [];
+      _ctxLojasRefs[c] = arr;
+      _ctxLojasLens[c] = arr.length;
+    }
+    return ctx;
   }
 
   /* Cache em memória das leituras PÚBLICAS (catálogo, salão, busca,
@@ -488,9 +563,10 @@ function lojaPublica(l, ctx) {
   }
 
   function getLoja(id) {
-    const l = DB._d().barbershops.find(x => x.id == id);
+    const db = DB._d();
+    const l = db.barbershops.find(x => x.id == id);
     if (!l) err(404, 'Salão não encontrado.');
-    return lojaPublica(l);
+    return lojaPublica(l, _ctxLojas(db));
   }
 
   /* Pacote da página pública do salão: loja + horários + galeria +
@@ -2205,9 +2281,10 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
   function bloqueiosDoDia(db, shopId, profId, dataISO) {
     const prefixo = dataISO + 'T';
     const blocks = [];
+    const ctx = _ctxLojas(db);
 
-    db.appointments.forEach(a => {
-      if (a.barbershop_id != shopId) return;
+    const agsDaLoja = ctx.agsPorLoja.get(String(shopId)) || [];
+    agsDaLoja.forEach(a => {
       if (!a.starts_at.startsWith(prefixo)) return;
       if (a.status === 'cancelado' || a.status === 'nao_compareceu') return;
       if (profId != null) {
@@ -2221,8 +2298,8 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       ]);
     });
 
-    db.schedule_exceptions.forEach(x => {
-      if (x.barbershop_id != shopId) return;
+    const excecoesDaLoja = ctx.excecoesPorLoja.get(String(shopId)) || [];
+    excecoesDaLoja.forEach(x => {
       if (x.professional_id != null && profId != null && x.professional_id != profId) return;
       if (profId == null && x.professional_id != null) return;
       const xIni = String(x.starts_at).slice(0, 10);
@@ -2300,6 +2377,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
    */
   function disponibilidade(barbershopId, dateISO, durMin, professionalId) {
     const db = DB._d();
+    const ctx = _ctxLojas(db);
     const shop = db.barbershops.find(b => b.id == barbershopId);
     if (!shop) err(404, 'Salão não encontrado.');
     if (!dateISO || !/^\d{4}-\d{2}-\d{2}$/.test(dateISO)) err(400, 'Informe uma data válida (AAAA-MM-DD).');
@@ -2307,8 +2385,9 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const slotInterval = clampInt(shop.slotIntervalMin || shop.slot_interval_min || STEP_MIN, 5, 180, STEP_MIN);
 
     const dow = DB.diaSemana(dateISO);
-    const linhaLoja = db.working_hours.find(w =>
-      w.barbershop_id == shop.id && w.professional_id == null && w.day_of_week === dow);
+    const horasDaLoja = ctx.horasPorLoja.get(String(shop.id)) || [];
+    const linhaLoja = horasDaLoja.find(w =>
+      w.professional_id == null && w.day_of_week === dow);
 
     const respostaBase = {
       date: dateISO, duration_min: dur,
@@ -2327,14 +2406,15 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const agoraMin = DB.agoraMinutos();
     const passou = t => ehHoje && t <= agoraMin;
 
-    let profsAtivos = db.professionals.filter(p => p.barbershop_id == shop.id && p.is_active);
+    let profsAtivos = (ctx.profsPorLoja.get(String(shop.id)) || []).filter(p => p.is_active);
     if (professionalId) profsAtivos = profsAtivos.filter(p => p.id == professionalId);
 
     if (profsAtivos.length === 0) {
       /* DT-03: valida contra a LOJA mesmo sem profissionais */
+      const agsDaLoja = ctx.agsPorLoja.get(String(shop.id)) || [];
       const bloqueios = bloqueiosDoDia(db, shop.id, null, dateISO)
-        .concat(db.appointments
-          .filter(a => a.barbershop_id == shop.id && a.professional_id == null &&
+        .concat(agsDaLoja
+          .filter(a => a.professional_id == null &&
             a.starts_at.startsWith(dateISO + 'T') &&
             a.status !== 'cancelado' && a.status !== 'nao_compareceu')
           .map(a => [DB.hhmmToMin(a.starts_at.slice(11)), DB.hhmmToMin(a.ends_at.slice(11))]));
@@ -2351,13 +2431,14 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const uniaoSet = new Set();
     const todasRanges = [];
     profsAtivos.forEach(p => {
-      const linha = db.working_hours.find(w =>
-        w.barbershop_id == shop.id && w.professional_id === p.id && w.day_of_week === dow);
+      const linha = horasDaLoja.find(w =>
+        w.professional_id === p.id && w.day_of_week === dow);
       const periodos = (linha && linha.is_open) ? periodosDeTrabalho(linha) : [];
       if (!periodos.length) periodos.push(...periodosLoja); // fallback ao expediente da loja
-      const slots = slotsLivres(periodos, dur, bloqueiosDoDia(db, shop.id, p.id, dateISO), slotInterval)
+      const bloqueios = bloqueiosDoDia(db, shop.id, p.id, dateISO);
+      const slots = slotsLivres(periodos, dur, bloqueios, slotInterval)
         .filter(h => !passou(DB.hhmmToMin(h)));
-      const ranges = rangesLivres(periodos, dur, bloqueiosDoDia(db, shop.id, p.id, dateISO));
+      const ranges = rangesLivres(periodos, dur, bloqueios);
       respostaBase.per_professional.push({
         professional_id: p.id, professional_name: p.name, color: p.color, slots, free_ranges: ranges
       });
@@ -2380,14 +2461,18 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       p.slots.some(h => DB.hhmmToMin(h) === alvo));
     if (!aptos.length) return null;
     const db = DB._d();
+    const ctx = _ctxLojas(db);
+    const agsDaLoja = ctx.agsPorLoja.get(String(barbershopId)) || [];
     const contagem = {};
-    aptos.forEach(p => { contagem[p.professional_id] = 0; });
-    db.appointments.filter(a =>
-      a.barbershop_id === barbershopId &&
-      a.starts_at.startsWith(dateISO) &&
-      a.status !== 'cancelado' &&
-      aptos.some(p => p.professional_id === a.professional_id)
-    ).forEach(a => { contagem[a.professional_id] = (contagem[a.professional_id] || 0) + 1; });
+    const idsAptos = new Set();
+    aptos.forEach(p => { contagem[p.professional_id] = 0; idsAptos.add(p.professional_id); });
+    agsDaLoja.forEach(a => {
+      if (a.barbershop_id !== barbershopId) return;
+      if (!a.starts_at.startsWith(dateISO)) return;
+      if (a.status === 'cancelado') return;
+      if (!idsAptos.has(a.professional_id)) return;
+      contagem[a.professional_id] = (contagem[a.professional_id] || 0) + 1;
+    });
     aptos.sort((a, b) => (contagem[a.professional_id] || 0) - (contagem[b.professional_id] || 0));
     return { professional_id: aptos[0].professional_id, professional_name: aptos[0].professional_name };
   }
@@ -2406,8 +2491,10 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     if (!/^\d{2}:\d{2}$/.test(hora)) err(400, 'Horário inválido (use HH:MM).');
     const dur = clampInt(durMin, 5, 600, 30);
     const iniMin = DB.hhmmToMin(hora);
+    const ctx = _ctxLojas(db);
 
-    let profs = db.professionals.filter(p => p.barbershop_id == shop.id && p.is_active);
+    let profs = (ctx.profsPorLoja.get(String(shop.id)) || [])
+      .filter(p => p.barbershop_id == shop.id && p.is_active);
     const candidatos = [];
     profs.forEach(p => {
       if (verificarSlot(db, shop.id, p.id, dateISO, iniMin, dur).ok) {
@@ -2741,17 +2828,19 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       return { ok: false, motivo: 'sem-horarios' };
     }
     const dow = DB.diaSemana(dateISO);
+    const ctx = _ctxLojas(db);
+    const horasDaLoja = ctx.horasPorLoja.get(String(shopId)) || [];
 
     let linha = null;
     if (profId != null) {
-      linha = db.working_hours.find(w =>
+      linha = horasDaLoja.find(w =>
         w.barbershop_id == shopId && w.professional_id === profId && w.day_of_week === dow);
       if (!linha || !linha.is_open) {
-        linha = db.working_hours.find(w =>
+        linha = horasDaLoja.find(w =>
           w.barbershop_id == shopId && w.professional_id == null && w.day_of_week === dow);
       }
     } else {
-      linha = db.working_hours.find(w =>
+      linha = horasDaLoja.find(w =>
         w.barbershop_id == shopId && w.professional_id == null && w.day_of_week === dow);
     }
 
@@ -2761,7 +2850,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const ocupado = profId != null
       ? bloqueiosDoDia(db, shopId, profId, dateISO)
       : bloqueiosDoDia(db, shopId, null, dateISO)
-        .concat(db.appointments
+        .concat((ctx.agsPorLoja.get(String(shopId)) || [])
           .filter(a => a.barbershop_id == shopId && a.professional_id != null &&
             a.starts_at.startsWith(dateISO + 'T') &&
             a.status !== 'cancelado' && a.status !== 'nao_compareceu')
@@ -3462,6 +3551,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       if (!idxRelatorio.has(r.barbershop_id + '|' + r.data)) idxRelatorio.set(r.barbershop_id + '|' + r.data, i);
     });
 
+    let alterou = false;
     for (const dia of alvos) {
       const diaCorrente = dia === hoje;
       for (const loja of db.barbershops) {
@@ -3477,19 +3567,39 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
           faixas[f] = (faixas[f] || 0) + 1;
         });
         const top = Object.keys(faixas).sort((a, b) => faixas[b] - faixas[a])[0] || null;
-        const snap = {
-          id: DB.proximoId(), barbershop_id: loja.id, data: dia,
-          faturamento: Math.round(faturamento * 100) / 100,
-          agendamentos: lista.length,
-          ticket: lista.length ? Math.round(faturamento / lista.length * 100) / 100 : null,
-          faixa_pico: top,
-          created_at: agoraISO()
-        };
-        if (idx >= 0) db.relatorios_diarios[idx] = snap;
-        else db.relatorios_diarios.push(snap);
+        const faturamentoRound = Math.round(faturamento * 100) / 100;
+        const ticketRound = lista.length ? Math.round(faturamento / lista.length * 100) / 100 : null;
+        if (idx >= 0) {
+          /* Só regrava quando o faturamento/atendimentos mudaram — antes o
+             job a cada 10 min trocava o snapshot (e o id) de todas as lojas
+             mesmo sem alteração, gerando DELETE+INSERT no PostgreSQL. */
+          const atual = db.relatorios_diarios[idx];
+          const ticketAtual = atual.ticket == null ? null : Number(atual.ticket);
+          const igual = Number(atual.faturamento || 0) === faturamentoRound &&
+            Number(atual.agendamentos || 0) === lista.length &&
+            ticketAtual === ticketRound &&
+            (atual.faixa_pico || null) === top;
+          if (igual) continue;
+          atual.faturamento = faturamentoRound;
+          atual.agendamentos = lista.length;
+          atual.ticket = ticketRound;
+          atual.faixa_pico = top;
+          atual.created_at = agoraISO();
+          alterou = true;
+        } else {
+          db.relatorios_diarios.push({
+            id: DB.proximoId(), barbershop_id: loja.id, data: dia,
+            faturamento: faturamentoRound,
+            agendamentos: lista.length,
+            ticket: ticketRound,
+            faixa_pico: top,
+            created_at: agoraISO()
+          });
+          alterou = true;
+        }
       }
     }
-    DB.salvar('relatorios_diarios');
+    if (alterou) DB.salvar('relatorios_diarios');
     return db.relatorios_diarios.filter(r => alvos.indexOf(r.data) >= 0).length;
   }
 

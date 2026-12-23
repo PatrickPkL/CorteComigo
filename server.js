@@ -82,6 +82,12 @@ try {
   process.exit(1);
 }
 const { API, Auth, Bot } = MODULOS_BOOT;
+const HttpCtx = require('./backend/httpctx');
+let _metrics = null;
+try { _metrics = require('./backend/metrics'); } catch (e) { _metrics = null; }
+function _aoFinalizarRequisicao() {
+  if (_metrics) { try { _metrics.contarRequisicao(this.statusCode); } catch (e) { /* opcional */ } }
+}
 
 const PORTA = Number(process.env.PORT || 3000);
 const RAIZ = path.join(__dirname, 'frontend');
@@ -131,9 +137,52 @@ const MIME = {
   '.map': 'application/json'
 };
 
-/* Cache dos arquivos estáticos (conteúdo, ETag e versões comprimidas). */
+/* Cache dos arquivos estáticos (conteúdo, ETag e versões comprimidas) e
+   cache curto de stat/resolução de rotas: evita um fs.statSync por hit sem
+   atrasar mais que ~1s a troca de arquivo em desenvolvimento. */
 const _staticCache = new Map();
 const STATIC_CACHE_MAX = _envInt('CC_STATIC_CACHE_MAX', 600, 10, 10000);
+const STATIC_STAT_TTL_MS = _envInt('CC_STATIC_STAT_MS', 1000, 0, 60000);
+const _staticStatCache = new Map();
+const _MAPA_LIMPO = {
+  '/catalogo': '/public/catalogo.html',
+  '/salao': '/public/salao-publico.html',
+  '/perfil': '/public/perfil.html',
+  '/login': '/admin/login.html',
+  '/privacidade': '/public/privacidade.html',
+  '/termos': '/public/termos.html',
+  '/lgpd': '/public/lgpd.html',
+  '/painel': '/admin/index.html',
+  '/agendamentos': '/admin/agendamentos.html',
+  '/clientes': '/admin/clientes.html',
+  '/servicos': '/admin/servicos.html',
+  '/profissionais': '/admin/profissionais.html',
+  '/horarios': '/admin/horarios.html',
+  '/funcionarios': '/admin/funcionarios.html',
+  '/relatorios': '/admin/relatorios.html',
+  '/assinatura': '/admin/assinatura.html',
+  '/configuracoes': '/admin/configuracoes.html',
+  '/suporte': '/admin/suporte.html',
+  '/relatorios-unica': '/admin/relatorios-unica.html'
+};
+function _dentroDaRaiz(alvo) {
+  return alvo === RAIZ || alvo.startsWith(RAIZ + path.sep);
+}
+function _statCacheado(arquivo) {
+  const agora = Date.now();
+  const emCache = _staticStatCache.get(arquivo);
+  if (emCache && STATIC_STAT_TTL_MS > 0 && (agora - emCache.ts) < STATIC_STAT_TTL_MS) return emCache;
+  let info;
+  try {
+    const st = fs.statSync(arquivo);
+    info = { ts: agora, ok: true, isDir: st.isDirectory(), mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, size: st.size };
+  } catch (e) {
+    info = { ts: agora, ok: false };
+  }
+  if (_staticStatCache.size >= 5000) _staticStatCache.clear();
+  _staticStatCache.set(arquivo, info);
+  return info;
+}
 
 /* Cabeçalhos de segurança aplicados a TODAS as respostas (RNF-14) */
 function headersPadrao(extra) {
@@ -201,6 +250,130 @@ function json(res, status, obj, extraHeaders) {
   headers['Content-Length'] = saida.length;
   res.writeHead(status, headers);
   res.end(saida);
+}
+
+/* ---------------- cache de respostas RPC públicas ----------------
+   As leituras públicas (catálogo, página do salão, busca, disponibilidade)
+   são idênticas para todos os usuários. Antes cada requisição executava a
+   regra de negócio, fazia JSON.stringify e comprimia (brotli/gzip) de novo.
+   Aqui guardamos o corpo já serializado + ETag e as versões comprimidas
+   sob demanda, indexados por método+args e pela revisão dos dados públicos
+   (DB.revDados()). Qualquer escrita que mude dados públicos zera o cache
+   na hora; TTL curto cobre dados dependentes do relógio (disponibilidade).
+   Nada específico de sessão/usuário entra neste cache. */
+const _RPC_CACHE_PUBLICO = new Map([
+  ['listarLojasPublicas', 60000],
+  ['getLoja', 60000],
+  ['paginaPublica', 60000],
+  ['buscar', 60000],
+  ['lojasProximas', 60000],
+  ['sugestoes', 60000],
+  ['servicosPublicos', 60000],
+  ['profissionaisDaLoja', 60000],
+  ['servicosDaLoja', 60000],
+  ['horariosDaLoja', 60000],
+  ['galeriaDaLoja', 60000],
+  ['reviewsDaLoja', 60000],
+  ['disponibilidade', 15000]
+]);
+const RPC_CACHE_MAX_ENTRADAS = _envInt('CC_RPC_CACHE_MAX_ENTRADAS', 400, 10, 10000);
+const RPC_CACHE_MAX_BYTES = _envInt('CC_RPC_CACHE_MAX_MB', 16, 1, 512) * 1024 * 1024;
+const RPC_CACHE_MAX_CORPO = _envInt('CC_RPC_CACHE_MAX_BODY_KB', 512, 16, 4096) * 1024;
+const _rpcCache = { rev: -1, dados: new Map(), bytes: 0 };
+
+function _rpcCacheAtualizar() {
+  const db = global.DB;
+  const rev = (db && typeof db.revDados === 'function') ? db.revDados()
+    : ((db && typeof db.rev === 'function') ? db.rev() : 0);
+  if (rev !== _rpcCache.rev) {
+    _rpcCache.rev = rev;
+    _rpcCache.dados.clear();
+    _rpcCache.bytes = 0;
+  }
+  return rev;
+}
+
+function _rpcCacheTamanhoEntrada(ent) {
+  return ent.raw.length + (ent.br ? ent.br.length : 0) + (ent.gzip ? ent.gzip.length : 0);
+}
+
+function _rpcCacheRemover(chave) {
+  const ent = _rpcCache.dados.get(chave);
+  if (!ent) return;
+  _rpcCache.dados.delete(chave);
+  _rpcCache.bytes -= _rpcCacheTamanhoEntrada(ent);
+  if (_rpcCache.bytes < 0) _rpcCache.bytes = 0;
+}
+
+function _rpcCacheObter(chave, agora, ttl) {
+  const ent = _rpcCache.dados.get(chave);
+  if (!ent) return null;
+  if ((agora - ent.ts) >= ttl) { _rpcCacheRemover(chave); return null; }
+  return ent;
+}
+
+function _rpcCacheGuardar(chave, valor, rev) {
+  if (rev !== _rpcCache.rev) return null;
+  const raw = Buffer.from(JSON.stringify({ ok: true, data: valor === undefined ? null : valor }), 'utf8');
+  if (raw.length > RPC_CACHE_MAX_CORPO || raw.length > RPC_CACHE_MAX_BYTES) return null;
+  const ent = {
+    ts: Date.now(),
+    raw: raw,
+    etag: '"' + crypto.createHash('sha1').update(raw).digest('hex').slice(0, 20) + '"',
+    br: null,
+    gzip: null
+  };
+  _rpcCacheRemover(chave);
+  while (_rpcCache.dados.size >= RPC_CACHE_MAX_ENTRADAS ||
+         (_rpcCache.bytes + raw.length) > RPC_CACHE_MAX_BYTES) {
+    const maisAntiga = _rpcCache.dados.keys().next().value;
+    if (maisAntiga === undefined) break;
+    _rpcCacheRemover(maisAntiga);
+  }
+  if ((_rpcCache.bytes + raw.length) > RPC_CACHE_MAX_BYTES) return null;
+  _rpcCache.dados.set(chave, ent);
+  _rpcCache.bytes += raw.length;
+  return ent;
+}
+
+function _rpcCacheComprimir(ent, codificacao) {
+  if (codificacao === 'br') {
+    if (!ent.br) {
+      const buf = comprimirBuffer(ent.raw, 'br');
+      if ((_rpcCache.bytes + buf.length) <= RPC_CACHE_MAX_BYTES) { ent.br = buf; _rpcCache.bytes += buf.length; }
+      else return buf;
+    }
+    return ent.br;
+  }
+  if (!ent.gzip) {
+    const buf = comprimirBuffer(ent.raw, 'gzip');
+    if ((_rpcCache.bytes + buf.length) <= RPC_CACHE_MAX_BYTES) { ent.gzip = buf; _rpcCache.bytes += buf.length; }
+    else return buf;
+  }
+  return ent.gzip;
+}
+
+function _responderRpcCache(req, res, ent) {
+  const ifNoneMatch = req.headers['if-none-match'];
+  if (ifNoneMatch && _etagConfere(ifNoneMatch, ent.etag)) {
+    res.writeHead(304, { 'ETag': ent.etag, 'Cache-Control': 'no-store', 'Vary': 'Accept-Encoding' });
+    return res.end();
+  }
+  const headers = {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store',
+    'Vary': 'Accept-Encoding',
+    'ETag': ent.etag
+  };
+  const codificacao = ent.raw.length >= 1024 ? codificacaoAceita(req) : null;
+  let corpo = ent.raw;
+  if (codificacao) {
+    corpo = _rpcCacheComprimir(ent, codificacao);
+    headers['Content-Encoding'] = codificacao;
+  }
+  headers['Content-Length'] = corpo.length;
+  res.writeHead(200, headers);
+  res.end(corpo);
 }
 
 // [SEGURANÇA] Helper para mascarar e-mail em logs
@@ -431,16 +604,22 @@ function handleRpc(req, res) {
     _rateMap.set(ip, { count: 1, reset: now + RATE_WINDOW_MS });
   }
 
-  let corpo = '';
+  const chunks = [];
+  let totalBytes = 0;
+  let corpoGrande = false;
   req.on('data', c => {
-    corpo += c;
+    if (corpoGrande) return;
+    totalBytes += c.length;
     // [SEGURANÇA] Reduzido de 2MB para 500KB — galeria envia 1 foto por chamada
-    if (corpo.length > 500 * 1024) req.destroy();
+    if (totalBytes > 500 * 1024) { corpoGrande = true; chunks.length = 0; req.destroy(); return; }
+    chunks.push(c);
   });
   req.on('end', () => {
+    if (corpoGrande) return;
     let metodo;
     let args;
     try {
+      const corpo = Buffer.concat(chunks, totalBytes).toString('utf8');
       ({ method: metodo, args } = JSON.parse(corpo || '{}'));
     } catch (e) {
       return json(res, 400, { ok: false, error: 'JSON inválido.' });
@@ -483,29 +662,19 @@ function handleRpc(req, res) {
     }
 
     /* segunda camada: métodos autenticados exigem token válido */
+    const tokenReq = req.headers['x-cc-token'] || null;
     if (_authRequired.has(metodo)) {
-      const tk = req.headers['x-cc-token'] || null;
-      if (!tk) {
+      if (!tokenReq) {
         return json(res, 401, { ok: false, error: 'Sessão expirada. Faça login novamente.' });
       }
-      global.__CC_REQUEST_TOKEN = tk;
-      global.__CC_HTTP = true;
-      try {
-        const u = Auth.usuarioAtual();
-        if (!u) {
-          return json(res, 401, { ok: false, error: 'Sessão expirada. Faça login novamente.' });
-        }
-      } catch (e) {
+      let u = null;
+      try { u = HttpCtx.rodar({ token: tokenReq, http: true }, () => Auth.usuarioAtual()); }
+      catch (e) { u = null; }
+      if (!u) {
         return json(res, 401, { ok: false, error: 'Sessão expirada. Faça login novamente.' });
-      } finally {
-        delete global.__CC_REQUEST_TOKEN;
-        delete global.__CC_HTTP;
       }
     }
 
-    global.__CC_REQUEST_TOKEN = req.headers['x-cc-token'] || null;
-    global.__CC_HTTP = true;
-    const ip = ipDoRequest(req);
     const ts = new Date().toISOString();
     // [SEGURANÇA] Nunca logar tokens, e-mails, telefones ou payloads de request
 
@@ -517,6 +686,19 @@ function handleRpc(req, res) {
         res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(retryAfter) });
         return res.end(JSON.stringify({ ok: false, status: 429, error: 'Muitas tentativas. Aguarde ' + retryAfter + 's.' }));
       }
+    }
+
+    return HttpCtx.rodar({ token: tokenReq, http: true }, () => {
+    /* Cache de leitura pública: resposta idêntica para todos os usuários. */
+    const ttlCache = _RPC_CACHE_PUBLICO.get(metodo) || 0;
+    let chaveCache = null;
+    let revCache = -1;
+    if (ttlCache > 0) {
+      revCache = _rpcCacheAtualizar();
+      const agoraCache = Date.now();
+      chaveCache = metodo + '\0' + JSON.stringify(argList);
+      const ent = _rpcCacheObter(chaveCache, agoraCache, ttlCache);
+      if (ent) return _responderRpcCache(req, res, ent);
     }
 
     try {
@@ -580,21 +762,17 @@ function handleRpc(req, res) {
               if (st >= 500) console.error('[rpc][ERR]', ts, 'method=' + metodo, 'ip=' + ip, 'status=' + st, 'args=[REDACTED]', e);
               json(res, st, Object.assign({ ok: false, status: st, error: (e && e.error) || 'Erro interno.' },
                 (e && e.code) ? { code: e.code } : null));
-            })
-          .finally(() => {
-            /* limpa o contexto HTTP somente depois de a Promise resolver —
-               funções async chamam Auth.usuarioAtual() internamente. */
-            delete global.__CC_REQUEST_TOKEN;
-            delete global.__CC_HTTP;
-          });
+            });
       }
       if (_metodosComCodigo.has(metodo)) _failedAuth.delete(ip);
       const escreveuSync = revAntes !== null && global.DB.rev() !== revAntes;
       if (!escreveuSync) {
-        const saida = json(res, 200, { ok: true, data: dados === undefined ? null : dados });
-        delete global.__CC_REQUEST_TOKEN;
-        delete global.__CC_HTTP;
-        return saida;
+        const valor = dados === undefined ? null : dados;
+        if (chaveCache && revCache === _rpcCacheAtualizar()) {
+          const ent = _rpcCacheGuardar(chaveCache, valor, revCache);
+          if (ent) return _responderRpcCache(req, res, ent);
+        }
+        return json(res, 200, { ok: true, data: valor });
       }
       return void global.DB.flush({ timeoutMs: 5000 }).then(r => {
         if (r && r.ok === false) {
@@ -607,9 +785,6 @@ function handleRpc(req, res) {
       }).catch(e => {
         console.error('[rpc][sync] falha no flush', e && e.message);
         json(res, 503, { ok: false, status: 503, error: 'Não foi possível salvar sua alteração com segurança. Tente novamente.' });
-      }).finally(() => {
-        delete global.__CC_REQUEST_TOKEN;
-        delete global.__CC_HTTP;
       });
     } catch (e) {
       const status = (e && e.status) || 500;
@@ -639,12 +814,10 @@ function handleRpc(req, res) {
       }
       // [SEGURANÇA] Nunca logar tokens, e-mails, telefones ou payloads de request
       if (status >= 500) console.error('[rpc][ERR]', ts, 'method=' + metodo, 'ip=' + ip, 'status=' + status, 'args=[REDACTED]', e);
-      const saida = json(res, status, Object.assign({ ok: false, status, error: (e && e.error) || 'Erro interno.' },
+      return json(res, status, Object.assign({ ok: false, status, error: (e && e.error) || 'Erro interno.' },
         (e && e.code) ? { code: e.code } : null));
-      delete global.__CC_REQUEST_TOKEN;
-      delete global.__CC_HTTP;
-      return saida;
     }
+    });
   });
 }
 
@@ -1223,66 +1396,53 @@ function handleWebhookMercadoPago(req, res, url) {
 
 /* ---------------- estáticos ---------------- */
 
-function servirEstatico(req, res, url) {
-  let caminho = decodeURIComponent(url.pathname);
-  const MAPA_LIMPO = {
-    '/catalogo': '/public/catalogo.html',
-    '/salao': '/public/salao-publico.html',
-    '/perfil': '/public/perfil.html',
-    '/login': '/admin/login.html',
-    '/privacidade': '/public/privacidade.html',
-    '/termos': '/public/termos.html',
-    '/lgpd': '/public/lgpd.html',
-    '/painel': '/admin/index.html',
-    '/agendamentos': '/admin/agendamentos.html',
-    '/clientes': '/admin/clientes.html',
-    '/servicos': '/admin/servicos.html',
-    '/profissionais': '/admin/profissionais.html',
-    '/horarios': '/admin/horarios.html',
-    '/funcionarios': '/admin/funcionarios.html',
-    '/relatorios': '/admin/relatorios.html',
-    '/assinatura': '/admin/assinatura.html',
-    '/configuracoes': '/admin/configuracoes.html',
-    '/suporte': '/admin/suporte.html',
-    '/relatorios-unica': '/admin/relatorios-unica.html'
-  };
+function servirEstatico(req, res, pathname) {
+  let caminho;
+  try { caminho = decodeURIComponent(pathname); }
+  catch (e) {
+    res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+    return res.end('400 — caminho inválido.');
+  }
   if (caminho === '/' || caminho === '/index.html') {
     caminho = '/public/telainicial.html';
-  } else if (MAPA_LIMPO[caminho]) {
-    caminho = MAPA_LIMPO[caminho];
+  } else if (_MAPA_LIMPO[caminho]) {
+    caminho = _MAPA_LIMPO[caminho];
   } else if (caminho.startsWith('/') && caminho.endsWith('.html')) {
-    const naRaiz = path.join(RAIZ, caminho);
-    const noPublic = path.join(RAIZ, 'public' + caminho);
-    if (!fs.existsSync(naRaiz) && fs.existsSync(noPublic)) {
+    const naRaiz = path.normalize(path.join(RAIZ, caminho));
+    const noPublic = path.normalize(path.join(RAIZ, 'public' + caminho));
+    if (!(_dentroDaRaiz(naRaiz) && _statCacheado(naRaiz).ok) &&
+        _dentroDaRaiz(noPublic) && _statCacheado(noPublic).ok) {
       caminho = '/public' + caminho;
     }
   }
 
   const alvo = path.normalize(path.join(RAIZ, caminho));
-  if (!alvo.startsWith(RAIZ)) {
+  if (!_dentroDaRaiz(alvo)) {
     res.writeHead(403);
     return res.end('Proibido');
   }
 
   let arquivo = alvo;
-  let st;
-  try {
-    st = fs.statSync(alvo);
-    if (st.isDirectory()) {
-      const index = path.join(alvo, 'index.html');
-      /* Pasta sem index (ex.: /public/, gerado por link relativo em página
-         com <base href="/public/">) vai para a tela inicial em vez de
-         responder um 404 cru no meio do site. */
-      if (!fs.existsSync(index)) {
-        res.writeHead(302, { Location: '/', 'Cache-Control': 'no-store' });
-        return res.end();
-      }
-      arquivo = index;
-      st = fs.statSync(arquivo);
-    }
-  } catch (e) {
+  let st = _statCacheado(alvo);
+  if (!st.ok) {
     res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
     return res.end('404 — não encontrado: ' + caminho);
+  }
+  if (st.isDir) {
+    const index = path.join(alvo, 'index.html');
+    /* Pasta sem index (ex.: /public/, gerado por link relativo em página
+       com <base href="/public/">) vai para a tela inicial em vez de
+       responder um 404 cru no meio do site. */
+    if (!_statCacheado(index).ok) {
+      res.writeHead(302, { Location: '/', 'Cache-Control': 'no-store' });
+      return res.end();
+    }
+    arquivo = index;
+    st = _statCacheado(index);
+    if (!st.ok) {
+      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+      return res.end('404 — não encontrado: ' + caminho);
+    }
   }
 
   const ext = path.extname(arquivo).toLowerCase();
@@ -1298,6 +1458,8 @@ function servirEstatico(req, res, url) {
     try {
       dados = fs.readFileSync(arquivo);
     } catch (e) {
+      _staticStatCache.delete(arquivo);
+      _staticCache.delete(arquivo);
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       return res.end('404 — não encontrado: ' + caminho);
     }
@@ -1505,13 +1667,24 @@ function marcarBootErro(mensagem) {
 
 /* ---------------- servidor ---------------- */
 
+function _pathnameDe(req) {
+  const bruto = req.url || '/';
+  if (bruto.charCodeAt(0) !== 47) {
+    try { return new URL(bruto, 'http://localhost').pathname; } catch (e) { return '/'; }
+  }
+  const q = bruto.indexOf('?');
+  let p = q >= 0 ? bruto.slice(0, q) : bruto;
+  const h = p.indexOf('#');
+  if (h >= 0) p = p.slice(0, h);
+  return p || '/';
+}
+
 function processarRequisicao(req, res) {
-  const url = new URL(req.url, 'http://localhost');
-  const pathname = url.pathname;
-  try {
-    const metrics = require('./backend/metrics');
-    res.on('finish', () => metrics.contarRequisicao(res.statusCode));
-  } catch (e) { /* métricas são opcionais */ }
+  const pathname = _pathnameDe(req);
+  if (_metrics && !res.__ccMetricas) {
+    res.__ccMetricas = true;
+    res.on('finish', _aoFinalizarRequisicao);
+  }
 
   /* Durante o boot o servidor JÁ escuta (Hostinger exige listen() rápido).
      /health e /api/versao respondem na hora (monitoramento/deploy); as
@@ -1548,12 +1721,14 @@ function processarRequisicao(req, res) {
         if (global.DB && typeof global.DB.statusConfig === 'function') corpo.config = global.DB.statusConfig();
       } catch (e) { /* opcional */ }
       try {
-        const m = require('./backend/metrics').snapshot();
-        corpo.uptimeS = m.uptimeS;
-        corpo.rssMB = m.rssMB;
-        corpo.eventLoopLag = m.eventLoopLag;
-        corpo.requisicoes = m.requisicoes;
-        corpo.erros5xx = m.erros5xx;
+        const m = _metrics ? _metrics.snapshot() : null;
+        if (m) {
+          corpo.uptimeS = m.uptimeS;
+          corpo.rssMB = m.rssMB;
+          corpo.eventLoopLag = m.eventLoopLag;
+          corpo.requisicoes = m.requisicoes;
+          corpo.erros5xx = m.erros5xx;
+        }
       } catch (e) { /* opcional */ }
       if (corpo.sync && corpo.sync.ultimoErroEm) corpo.ok = ok;
       json(res, ok ? 200 : 503, corpo);
@@ -1568,8 +1743,10 @@ function processarRequisicao(req, res) {
   }
 
   /* magic-link */
-  if (req.method === 'GET' && url.pathname === '/magic-link') {
-    const tk = url.searchParams.get('token');
+  if (req.method === 'GET' && pathname === '/magic-link') {
+    let urlMagic;
+    try { urlMagic = new URL(req.url, 'http://localhost'); } catch (e) { urlMagic = null; }
+    const tk = urlMagic ? urlMagic.searchParams.get('token') : null;
     if (!tk) { res.writeHead(400, headersPadrao({ 'Content-Type': 'text/plain; charset=utf-8' })); return res.end('Token ausente.'); }
     const html = '<!DOCTYPE html>\n<html lang="pt-BR">\n<head><meta charset="UTF-8"><meta http-equiv="refresh" content="0;url=../admin/">\n<title>Entrando...</title></head>\n<body><p>Entrando no Corte Comigo...</p><script src="../shared/js/magic-link.js"></script></body></html>';
     res.writeHead(200, headersPadrao({ 'Content-Type': 'text/html; charset=utf-8', 'Content-Length': Buffer.byteLength(html), 'Cache-Control': 'no-store' }));
@@ -1577,16 +1754,16 @@ function processarRequisicao(req, res) {
   }
   /* super-admin routes */
   if (pathname.indexOf('/api/super-admin/') === 0) {
-    return void handleSuperAdmin(req, res, pathname, url);
+    return void handleSuperAdmin(req, res, pathname, new URL(req.url, 'http://localhost'));
   }
   if (req.method === 'POST' && pathname === '/api/referral/track') {
     return void handleReferralTrack(req, res);
   }
   if (req.method === 'POST' && pathname === '/api/rpc') return handleRpc(req, res);
   if (req.method === 'POST' && pathname === '/webhooks/mercadopago') {
-    return handleWebhookMercadoPago(req, res, url);
+    return handleWebhookMercadoPago(req, res, new URL(req.url, 'http://localhost'));
   }
-  if (req.method === 'GET' || req.method === 'HEAD') return servirEstatico(req, res, url);
+  if (req.method === 'GET' || req.method === 'HEAD') return servirEstatico(req, res, pathname);
   res.writeHead(405);
   res.end('Método não permitido');
 }
