@@ -823,6 +823,23 @@ p.sa-hint {
 .sa-input { width: 120px; }
 
 /* ---------- links de indicação ---------- */
+.links-abas {
+  margin-bottom: 14px;
+}
+.links-aba-count {
+  display: inline-block;
+  min-width: 20px;
+  margin-left: 4px;
+  padding: 0 6px;
+  border-radius: 999px;
+  background: rgba(0,0,0,.18);
+  font-size: .78rem;
+  font-weight: 600;
+  line-height: 1.45;
+}
+.links-hint {
+  margin: -4px 0 14px;
+}
 .links-toolbar {
   display: flex;
   justify-content: flex-start;
@@ -851,6 +868,13 @@ p.sa-hint {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+.links-btn-excluir {
+  color: var(--danger);
+  border-color: rgba(161,67,60,.5);
+}
+.links-btn-excluir:hover {
+  border-color: var(--danger);
 }
 .sa-btn-mini {
   padding: 5px 10px;

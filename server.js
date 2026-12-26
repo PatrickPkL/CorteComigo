@@ -500,7 +500,7 @@ const _RPC_BLOQUEADOS = new Set([
   'saListarDenuncias', 'saResolverDenuncia',
   'saListarPlanos', 'saAtualizarPrecosPlano', 'saCriarPlano', 'saEditarPlano', 'saExcluirPlano',
   'saObterConfig', 'saDefinirSiteGratis', 'saDefinirTrial',
-  'saListarLinks', 'saCriarLink', 'saEditarLink', 'saResultadosLink',
+  'saListarLinks', 'saCriarLink', 'saEditarLink', 'saExcluirLink', 'saResultadosLink',
   'saMarcarComissaoPaga', 'saPagarComissoesLink',
   'saSituacao', 'saLogs',
   'definirModoTrial'
@@ -890,6 +890,13 @@ function handleSuperAdmin(req, res, pathname, url) {
     return readBody().then(dados => {
       json(res, 200, { ok: true, data: API.saEditarLink(idParam, dados) });
     }).catch(e => json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
+  }
+
+  /* DELETE /api/super-admin/link/:id — exclui o link definitivamente */
+  if (rota === 'link' && idParam && parts[2] === undefined && req.method === 'DELETE') {
+    try { json(res, 200, { ok: true, data: API.saExcluirLink(idParam) }); }
+    catch (e) { json(res, (e && e.status) || 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
+    return;
   }
 
   /* GET /api/super-admin/link/:id/resultados */

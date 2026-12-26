@@ -67,7 +67,11 @@
 <main class="sa-main">
   <div class="sa-header">
     <h1 id="link-titulo">Resultados do link</h1>
-    <button type="button" class="sa-btn-novo" id="btn-pagar-pendentes">Pagar pendentes</button>
+    <div class="sa-header-extra">
+      <button type="button" class="sa-btn sa-btn-ghost" id="btn-alternar-link">Desativar link</button>
+      <button type="button" class="sa-btn-novo" id="btn-pagar-pendentes">Pagar pendentes</button>
+      <button type="button" class="sa-btn sa-btn-danger" id="btn-excluir-link">Excluir link</button>
+    </div>
   </div>
 
   <div class="link-info">
@@ -77,6 +81,7 @@
       <button type="button" class="sa-btn sa-btn-ghost sa-btn-mini" id="btn-copiar-url">Copiar</button>
     </div>
     <p class="sa-hint" id="link-status">—</p>
+    <p class="sa-hint">O PIX ao indicador é manual. Confira os números abaixo, faça a transferência e depois registre o pagamento como pago.</p>
   </div>
 
   <div class="sa-stats-grid">
@@ -90,14 +95,22 @@
     </div>
     <div class="sa-stat-card">
       <div class="sa-stat-label">Assinantes qualificados</div>
-      <div class="sa-stat-value" id="stat-cadastros">-</div>
+      <div class="sa-stat-value" id="stat-cadastros">—</div>
     </div>
     <div class="sa-stat-card">
-      <div class="sa-stat-label">Comissões pendentes</div>
+      <div class="sa-stat-label">Pagamentos qualificados</div>
+      <div class="sa-stat-value" id="stat-pagamentos">—</div>
+    </div>
+    <div class="sa-stat-card">
+      <div class="sa-stat-label">Faturamento gerado pelo link</div>
+      <div class="sa-stat-value" id="stat-gerado">—</div>
+    </div>
+    <div class="sa-stat-card">
+      <div class="sa-stat-label">Comissão pendente (PIX manual)</div>
       <div class="sa-stat-value" id="stat-pendentes">—</div>
     </div>
     <div class="sa-stat-card">
-      <div class="sa-stat-label">Total devido</div>
+      <div class="sa-stat-label">Comissão total devida</div>
       <div class="sa-stat-value" id="stat-devido">—</div>
     </div>
     <div class="sa-stat-card">
@@ -107,6 +120,31 @@
     <div class="sa-stat-card">
       <div class="sa-stat-label">Comissões canceladas</div>
       <div class="sa-stat-value" id="stat-canceladas">—</div>
+    </div>
+  </div>
+
+  <div class="sa-card">
+    <div class="sa-card-head">
+      <h3>Planos assinados por este link</h3>
+      <span class="sa-data">Somente pagamentos qualificados (após 7 dias, sem estorno)</span>
+    </div>
+    <div class="sa-table-wrap">
+      <table class="sa-table">
+        <thead>
+          <tr>
+            <th>Plano</th>
+            <th>Assinantes</th>
+            <th>Pagamentos</th>
+            <th>Faturamento gerado</th>
+            <th>Comissão</th>
+            <th>Comissão pendente</th>
+            <th>Comissão paga</th>
+          </tr>
+        </thead>
+        <tbody id="tbody-planos">
+          <tr><td colspan="7" class="sa-loading">Carregando...</td></tr>
+        </tbody>
+      </table>
     </div>
   </div>
 
@@ -137,7 +175,8 @@
 
   <div class="sa-card">
     <div class="sa-card-head">
-      <h3>Comissões</h3>
+      <h3>Comissões e pagamentos qualificados</h3>
+      <span class="sa-data">O PIX é manual: marque como paga somente após transferir</span>
     </div>
     <div class="sa-table-wrap">
       <table class="sa-table">

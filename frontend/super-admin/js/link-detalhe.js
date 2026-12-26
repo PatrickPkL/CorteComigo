@@ -1,6 +1,6 @@
 /* ============================================================
-   Corte Comigo – super-admin/js/link-detalhe.js
-   Resultados, cadastros e comissões de um link de indicação.
+   Corte Comigo - super-admin/js/link-detalhe.js
+   Resultados, planos assinados, cadastros e comissões de um link.
    Requer super-auth.js carregado antes.
    ============================================================ */
 
@@ -13,6 +13,9 @@ document.addEventListener('DOMContentLoaded', function () {
   var btnSair = document.getElementById('btn-sair');
   var btnPagar = document.getElementById('btn-pagar-pendentes');
   var btnCopiar = document.getElementById('btn-copiar-url');
+  var btnAlternar = document.getElementById('btn-alternar-link');
+  var btnExcluir = document.getElementById('btn-excluir-link');
+  var linkAtual = null;
   var urlAtual = '';
 
   function brl(cents) {
@@ -22,9 +25,9 @@ document.addEventListener('DOMContentLoaded', function () {
   }
 
   function dataHora(iso) {
-    if (!iso) return '—';
+    if (!iso) return '-';
     var d = new Date(iso);
-    if (isNaN(d.getTime())) return '—';
+    if (isNaN(d.getTime())) return '-';
     return d.toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' });
   }
 
@@ -76,6 +79,10 @@ document.addEventListener('DOMContentLoaded', function () {
           saAuth.logout();
           return null;
         }
+        if (res.status === 404) {
+          showToast('Link não encontrado.', 'error');
+          return null;
+        }
         return res.json();
       })
       .then(function (ret) {
@@ -91,6 +98,7 @@ document.addEventListener('DOMContentLoaded', function () {
   function renderizar(dados) {
     var link = dados.link || {};
     var resumo = dados.resumo || {};
+    linkAtual = link;
     urlAtual = link.url || urlDoLink(link.code);
 
     document.title = link.name + ' · Links · Corte Comigo';
@@ -98,26 +106,81 @@ document.addEventListener('DOMContentLoaded', function () {
     document.getElementById('link-url').textContent = urlAtual;
     document.getElementById('link-status').textContent =
       (link.active ? 'Link ativo' : 'Link inativo') +
-      ' · comissão de ' + String(link.commission_pct).replace('.', ',') + '%';
+      ' — comissão de ' + String(link.commission_pct).replace('.', ',') + '%';
 
     document.getElementById('stat-visitas').textContent = resumo.visitas || 0;
     document.getElementById('stat-visitantes').textContent = resumo.visitantes_unicos || 0;
     document.getElementById('stat-cadastros').textContent =
       resumo.assinantes_qualificados != null ? resumo.assinantes_qualificados : (resumo.cadastros || 0);
+    document.getElementById('stat-pagamentos').textContent = resumo.pagamentos_qualificados || 0;
+    document.getElementById('stat-gerado').textContent = brl(resumo.total_gerado_cents);
     document.getElementById('stat-pendentes').textContent = brl(resumo.pendentes_cents);
-    document.getElementById('stat-devido').textContent = brl(resumo.total_devido_cents);
+    document.getElementById('stat-devido').textContent = brl(
+      resumo.total_comissao_cents != null ? resumo.total_comissao_cents : resumo.total_devido_cents);
     document.getElementById('stat-pagas').textContent = brl(resumo.pagas_cents);
     document.getElementById('stat-canceladas').textContent = brl(resumo.canceladas_cents);
 
+    if (btnAlternar) {
+      btnAlternar.disabled = false;
+      btnAlternar.textContent = link.active ? 'Desativar link' : 'Reativar link';
+    }
+    if (btnExcluir) {
+      btnExcluir.disabled = false;
+      btnExcluir.textContent = 'Excluir link';
+    }
     if (btnPagar) {
       btnPagar.disabled = !(resumo.pendentes_cents > 0);
       btnPagar.textContent = resumo.pendentes_cents > 0
-        ? 'Pagar pendentes (' + brl(resumo.pendentes_cents) + ')'
+        ? 'Marcar ' + brl(resumo.pendentes_cents) + ' como pagas'
         : 'Sem pendências';
     }
 
+    renderPlanos(dados.planos || []);
     renderCadastros(dados.cadastros || []);
     renderComissoes(dados.comissoes || []);
+  }
+
+  function renderPlanos(lista) {
+    var tbody = document.getElementById('tbody-planos');
+    if (!tbody) return;
+    tbody.innerHTML = '';
+    if (!lista.length) {
+      tbody.appendChild(vazio(7, 'Nenhum plano assinado por este link ainda. Os dados aparecem após 7 dias do pagamento e sem estorno.'));
+      return;
+    }
+    lista.forEach(function (p) {
+      var tr = document.createElement('tr');
+
+      var tdPlano = document.createElement('td');
+      tdPlano.textContent = p.plano_nome || '—';
+
+      var tdAssinantes = document.createElement('td');
+      tdAssinantes.textContent = String(Number(p.assinantes) || 0);
+
+      var tdPagamentos = document.createElement('td');
+      tdPagamentos.textContent = String(Number(p.pagamentos) || 0);
+
+      var tdFaturamento = document.createElement('td');
+      tdFaturamento.textContent = brl(p.faturamento_cents);
+
+      var tdComissao = document.createElement('td');
+      tdComissao.textContent = brl(p.comissao_cents);
+
+      var tdPendente = document.createElement('td');
+      tdPendente.textContent = brl(p.pendente_cents);
+
+      var tdPaga = document.createElement('td');
+      tdPaga.textContent = brl(p.paga_cents);
+
+      tr.appendChild(tdPlano);
+      tr.appendChild(tdAssinantes);
+      tr.appendChild(tdPagamentos);
+      tr.appendChild(tdFaturamento);
+      tr.appendChild(tdComissao);
+      tr.appendChild(tdPendente);
+      tr.appendChild(tdPaga);
+      tbody.appendChild(tr);
+    });
   }
 
   function renderCadastros(lista) {
@@ -184,9 +247,9 @@ document.addEventListener('DOMContentLoaded', function () {
       var tr = document.createElement('tr');
 
       var tdLoja = document.createElement('td');
-      tdLoja.textContent = c.loja_nome || '—';
+      tdLoja.textContent = c.loja_nome || '-';
       var tdPlano = document.createElement('td');
-      tdPlano.textContent = c.plano_nome || '—';
+      tdPlano.textContent = c.plano_nome || '-';
       var tdBase = document.createElement('td');
       tdBase.textContent = brl(c.valor_base_cents);
       var tdPct = document.createElement('td');
@@ -200,7 +263,7 @@ document.addEventListener('DOMContentLoaded', function () {
       tdStatus.appendChild(badge);
       var tdPago = document.createElement('td');
       tdPago.className = 'sa-data';
-      tdPago.textContent = c.pago_em ? dataHora(c.pago_em) : '—';
+      tdPago.textContent = c.pago_em ? dataHora(c.pago_em) : '-';
       if (c.pago_por) {
         var por = document.createElement('div');
         por.textContent = c.pago_por;
@@ -215,7 +278,7 @@ document.addEventListener('DOMContentLoaded', function () {
         btn.addEventListener('click', function () { marcarPaga(c.id, btn); });
         tdAcoes.appendChild(btn);
       } else {
-        tdAcoes.textContent = '—';
+        tdAcoes.textContent = '-';
       }
 
       tr.appendChild(tdLoja);
@@ -257,10 +320,10 @@ document.addEventListener('DOMContentLoaded', function () {
 
   function pagarPendentes() {
     if (!linkId) return;
-    if (!window.confirm('Confirmar o pagamento de TODAS as comissões pendentes deste link?')) return;
+    if (!window.confirm('Confirmar que você JÁ PAGOU (PIX manual) todas as comissões pendentes deste link?\n\nIsso apenas registra as comissões como pagas no sistema.')) return;
     btnPagar.disabled = true;
     var texto = btnPagar.textContent;
-    btnPagar.textContent = 'Pagando...';
+    btnPagar.textContent = 'Registrando...';
     fetch('/api/super-admin/link/' + encodeURIComponent(linkId) + '/comissoes/pagar', {
       method: 'POST',
       headers: Object.assign({ 'Content-Type': 'application/json' }, saAuth.headers()),
@@ -279,21 +342,98 @@ document.addEventListener('DOMContentLoaded', function () {
           return;
         }
         var qtd = (ret.data && ret.data.quantidade) || 0;
+        var total = (ret.data && ret.data.total_cents) || 0;
         var aguardando = (ret.data && ret.data.aguardando_carencia) || 0;
-        var msg = qtd + ' comissão(ões) marcada(s) como paga(s).';
+        var msg = qtd + ' comissão(ões) marcada(s) como paga(s)' +
+          (total ? ' (' + brl(total) + ')' : '') + '.';
         if (aguardando > 0) msg += ' ' + aguardando + ' aguardando o prazo de reembolso.';
         showToast(msg);
         carregar();
       })
       .catch(function () {
-        showToast('Erro ao pagar comissões.', 'error');
+        showToast('Erro ao registrar pagamento das comissões.', 'error');
         btnPagar.disabled = false;
         btnPagar.textContent = texto;
       });
   }
 
+  function alternarLink() {
+    if (!linkAtual) return;
+    var novoAtivo = !linkAtual.active;
+    if (!novoAtivo && !window.confirm(
+      'Desativar o link "' + linkAtual.name + '"?\n\n' +
+      'Ele deixará de registrar visitas e será movido para Links inativos. ' +
+      'Os resultados já registrados continuam disponíveis.'
+    )) return;
+    btnAlternar.disabled = true;
+    var texto = btnAlternar.textContent;
+    btnAlternar.textContent = novoAtivo ? 'Reativando...' : 'Desativando...';
+    fetch('/api/super-admin/link/' + encodeURIComponent(linkAtual.id), {
+      method: 'PUT',
+      headers: Object.assign({ 'Content-Type': 'application/json' }, saAuth.headers()),
+      body: JSON.stringify({ active: novoAtivo })
+    })
+      .then(function (res) {
+        if (res.status === 401 || res.status === 403) { saAuth.logout(); return null; }
+        return res.json();
+      })
+      .then(function (ret) {
+        if (!ret) return;
+        if (ret.error) {
+          showToast(ret.error, 'error');
+          btnAlternar.disabled = false;
+          btnAlternar.textContent = texto;
+          return;
+        }
+        showToast(novoAtivo ? 'Link reativado.' : 'Link desativado e movido para Links inativos.');
+        carregar();
+      })
+      .catch(function () {
+        showToast('Erro ao alterar o status do link.', 'error');
+        btnAlternar.disabled = false;
+        btnAlternar.textContent = texto;
+      });
+  }
+
+  function excluirLinkAtual() {
+    if (!linkAtual) return;
+    if (!window.confirm(
+      'Excluir DEFINITIVAMENTE o link "' + linkAtual.name + '"?\n\n' +
+      'O link, as visitas, as atribuições e o histórico de comissões dele ' +
+      'serão apagados do banco de dados. Essa ação não pode ser desfeita.'
+    )) return;
+    btnExcluir.disabled = true;
+    btnExcluir.textContent = 'Excluindo...';
+    fetch('/api/super-admin/link/' + encodeURIComponent(linkAtual.id), {
+      method: 'DELETE',
+      headers: saAuth.headers()
+    })
+      .then(function (res) {
+        if (res.status === 401 || res.status === 403) { saAuth.logout(); return null; }
+        return res.json();
+      })
+      .then(function (ret) {
+        if (!ret) return;
+        if (ret.error) {
+          showToast(ret.error, 'error');
+          btnExcluir.disabled = false;
+          btnExcluir.textContent = 'Excluir link';
+          return;
+        }
+        showToast('Link excluído definitivamente.');
+        window.location.href = 'links.html';
+      })
+      .catch(function () {
+        showToast('Erro ao excluir o link.', 'error');
+        btnExcluir.disabled = false;
+        btnExcluir.textContent = 'Excluir link';
+      });
+  }
+
   if (btnCopiar) btnCopiar.addEventListener('click', copiar);
   if (btnPagar) btnPagar.addEventListener('click', pagarPendentes);
+  if (btnAlternar) btnAlternar.addEventListener('click', alternarLink);
+  if (btnExcluir) btnExcluir.addEventListener('click', excluirLinkAtual);
   if (btnSair) {
     btnSair.addEventListener('click', function (ev) {
       ev.preventDefault();

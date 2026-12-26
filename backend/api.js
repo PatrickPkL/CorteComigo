@@ -5675,14 +5675,39 @@ function enviarSolicitacaoLGPD(dados) {
   }
 
   function saListarLinks() {
+    /* Materializa comissões maduras antes de resumir (idempotente). */
+    _madurarComissoesIndicacao();
     var db = _db();
-    var porLink = _mapaAssinantesQualificados(db, Date.now());
+    var agoraMs = Date.now();
+    var porLink = _mapaAssinantesQualificados(db, agoraMs);
+    var metricas = {};
+    (db.referral_commissions || []).forEach(function(c) {
+      if (!c || c.link_id == null) return;
+      var k = String(c.link_id);
+      var m = metricas[k] || (metricas[k] = {
+        pagamentos_qualificados: 0,
+        total_gerado_cents: 0,
+        comissao_pendente_cents: 0,
+        comissao_paga_cents: 0
+      });
+      if (c.status === 'cancelada') return;
+      m.pagamentos_qualificados++;
+      m.total_gerado_cents += Number(c.base_amount_cents) || 0;
+      if (c.status === 'pendente') m.comissao_pendente_cents += Number(c.commission_cents) || 0;
+      else if (c.status === 'paga') m.comissao_paga_cents += Number(c.commission_cents) || 0;
+    });
     return (db.referral_links || [])
       .slice()
       .sort(function(a, b) { return String(b.created_at).localeCompare(String(a.created_at)); })
       .map(function(l) {
         var pub = _linkPublico(l);
-        pub.assinantes_qualificados = porLink[String(l.id)] || 0;
+        var k = String(l.id);
+        var m = metricas[k] || {};
+        pub.assinantes_qualificados = porLink[k] || 0;
+        pub.pagamentos_qualificados = m.pagamentos_qualificados || 0;
+        pub.total_gerado_cents = m.total_gerado_cents || 0;
+        pub.comissao_pendente_cents = m.comissao_pendente_cents || 0;
+        pub.comissao_paga_cents = m.comissao_paga_cents || 0;
         return pub;
       });
   }
@@ -5726,6 +5751,23 @@ function enviarSolicitacaoLGPD(dados) {
     link.updated_at = agoraISO();
     DB.salvar('referral_links');
     return _linkPublico(link);
+  }
+
+  /* Exclui o link em definitivo, junto com visitas, atribuições e
+     comissões ligadas a ele (o sync remove as linhas do PostgreSQL;
+     as FKs de indicação usam ON DELETE CASCADE desde a migração 036).
+     Pagamentos, lojas e usuários não são alterados. */
+  function saExcluirLink(id) {
+    var db = _db();
+    var link = (db.referral_links || []).find(function(l) { return l.id == id; });
+    if (!link) err(404, 'Link não encontrado.');
+    var lid = link.id;
+    db.referral_visits = (db.referral_visits || []).filter(function(v) { return v.link_id != lid; });
+    db.referral_attributions = (db.referral_attributions || []).filter(function(a) { return a.link_id != lid; });
+    db.referral_commissions = (db.referral_commissions || []).filter(function(c) { return c.link_id != lid; });
+    db.referral_links = (db.referral_links || []).filter(function(l) { return l.id != lid; });
+    DB.salvar(['referral_visits', 'referral_attributions', 'referral_commissions', 'referral_links']);
+    return { ok: true, id: lid };
   }
 
   function saResultadosLink(id) {
@@ -5786,6 +5828,54 @@ function enviarSolicitacaoLGPD(dados) {
       return String(b.qualificado_em).localeCompare(String(a.qualificado_em));
     });
 
+    /* Planos assinados via link: agrupa os pagamentos qualificados (cada
+       comissão não cancelada representa um pagamento real maduro). O
+       faturamento é o valor bruto pago; a comissão é o valor do indicador. */
+    var planosMap = new Map();
+    comissoes.forEach(function(c) {
+      if (c.status === 'cancelada') return;
+      var chave = c.plan_id != null ? String(c.plan_id) : '';
+      var item = planosMap.get(chave);
+      var plano = c.plan_id ? planosPorId.get(c.plan_id) : null;
+      if (!item) {
+        item = {
+          plan_id: c.plan_id || null,
+          plano_nome: plano ? plano.name : 'Plano removido',
+          lojas: new Set(),
+          pagamentos: 0,
+          faturamento_cents: 0,
+          comissao_cents: 0,
+          pendente_cents: 0,
+          paga_cents: 0
+        };
+        planosMap.set(chave, item);
+      }
+      var valor = Number(c.commission_cents) || 0;
+      item.lojas.add(String(c.barbershop_id));
+      item.pagamentos++;
+      item.faturamento_cents += Number(c.base_amount_cents) || 0;
+      item.comissao_cents += valor;
+      if (c.status === 'pendente') item.pendente_cents += valor;
+      else if (c.status === 'paga') item.paga_cents += valor;
+    });
+    var planos = [];
+    planosMap.forEach(function(item) {
+      planos.push({
+        plan_id: item.plan_id,
+        plano_nome: item.plano_nome,
+        assinantes: item.lojas.size,
+        pagamentos: item.pagamentos,
+        faturamento_cents: item.faturamento_cents,
+        comissao_cents: item.comissao_cents,
+        pendente_cents: item.pendente_cents,
+        paga_cents: item.paga_cents
+      });
+    });
+    planos.sort(function(a, b) {
+      return (b.faturamento_cents - a.faturamento_cents) ||
+        String(a.plano_nome).localeCompare(String(b.plano_nome));
+    });
+
     var resumo = {
       visitas: visitas.length,
       visitantes_unicos: Object.keys(visitantes).length,
@@ -5794,6 +5884,10 @@ function enviarSolicitacaoLGPD(dados) {
       cadastros_total: atribuicoes.length,
       aguardando_qualificacao: Math.max(0, atribuicoes.length - cadastros.length),
       comissoes: comissoes.length,
+      pagamentos_qualificados: 0,
+      planos_assinados: planos.length,
+      total_gerado_cents: 0,
+      total_comissao_cents: 0,
       pendentes_cents: 0,
       pagas_cents: 0,
       canceladas_cents: 0,
@@ -5801,11 +5895,17 @@ function enviarSolicitacaoLGPD(dados) {
     };
     comissoes.forEach(function(c) {
       var valor = Number(c.commission_cents) || 0;
+      if (c.status === 'cancelada') {
+        resumo.canceladas_cents += valor;
+        return;
+      }
+      resumo.pagamentos_qualificados++;
+      resumo.total_gerado_cents += Number(c.base_amount_cents) || 0;
       if (c.status === 'pendente') resumo.pendentes_cents += valor;
       else if (c.status === 'paga') resumo.pagas_cents += valor;
-      else if (c.status === 'cancelada') resumo.canceladas_cents += valor;
     });
-    resumo.total_devido_cents = resumo.pendentes_cents + resumo.pagas_cents;
+    resumo.total_comissao_cents = resumo.pendentes_cents + resumo.pagas_cents;
+    resumo.total_devido_cents = resumo.total_comissao_cents;
 
     var listaComissoes = comissoes.map(function(c) {
       var loja = lojasPorId.get(c.barbershop_id);
@@ -5831,6 +5931,7 @@ function enviarSolicitacaoLGPD(dados) {
     return {
       link: _linkPublico(link),
       resumo: resumo,
+      planos: planos,
       cadastros: cadastros,
       comissoes: listaComissoes
     };
@@ -6046,7 +6147,7 @@ function enviarSolicitacaoLGPD(dados) {
     saListarDenuncias, saResolverDenuncia,
     saListarPlanos, saAtualizarPrecosPlano, saCriarPlano, saEditarPlano, saExcluirPlano,
     saObterConfig, saDefinirSiteGratis, saDefinirTrial,
-    saListarLinks, saCriarLink, saEditarLink, saResultadosLink,
+    saListarLinks, saCriarLink, saEditarLink, saExcluirLink, saResultadosLink,
     saMarcarComissaoPaga, saPagarComissoesLink
   };
 })();

@@ -69,12 +69,23 @@
     <h1>Links</h1>
   </div>
 
+  <div class="sa-filtros links-abas" id="links-abas" role="tablist" aria-label="Filtrar links por status">
+    <button type="button" class="sa-filtro-btn active" id="tab-links-ativos" data-aba="ativos" role="tab" aria-selected="true">
+      Links ativos <span class="links-aba-count" id="count-links-ativos">0</span>
+    </button>
+    <button type="button" class="sa-filtro-btn" id="tab-links-inativos" data-aba="inativos" role="tab" aria-selected="false">
+      Links inativos <span class="links-aba-count" id="count-links-inativos">0</span>
+    </button>
+  </div>
+
   <div class="links-toolbar">
     <button type="button" class="sa-btn-novo" id="btn-criar-link">+ Criar link</button>
     <input type="search" class="sa-input links-busca" id="filtro-nome-link"
       placeholder="Filtrar por nome..." aria-label="Filtrar links por nome"
       autocomplete="off" spellcheck="false">
   </div>
+
+  <p class="sa-hint links-hint">O faturamento gerado soma os pagamentos qualificados (após 7 dias, sem estorno). A comissão pendente é o valor a repassar ao indicador; o PIX é feito manualmente e depois registrado na tela de resultados.</p>
 
   <div class="sa-card">
     <div class="sa-table-wrap">
@@ -84,11 +95,13 @@
             <th>Nome do link</th>
             <th>Link</th>
             <th>Assinantes qualificados</th>
+            <th>Faturamento gerado</th>
+            <th>Comissão pendente</th>
             <th>Ações</th>
           </tr>
         </thead>
         <tbody id="tbody-links">
-          <tr><td colspan="4" class="sa-loading">Carregando...</td></tr>
+          <tr><td colspan="6" class="sa-loading">Carregando...</td></tr>
         </tbody>
       </table>
     </div>
