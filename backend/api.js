@@ -5093,15 +5093,21 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const metricas = [];
 
     // 1. Memória do processo (Node.js)
+    /* Percentual sobre o limite real do heap do V8 (heap_size_limit),
+       não sobre o heapTotal: heapTotal é só a memória já reservada pelo
+       V8 e fica sempre próximo do heapUsed, fazendo a porcentagem beirar
+       100% (falsa emergência) mesmo com o processo usando poucos MB. */
+    const v8 = require('v8');
     const mem = process.memoryUsage();
+    const heapLimit = v8.getHeapStatistics().heap_size_limit;
     const memUsageMB = Math.round(mem.heapUsed / 1024 / 1024);
-    const memLimitMB = Math.round(mem.heapTotal / 1024 / 1024);
-    const memPct = memLimitMB > 0 ? Math.round((memUsageMB / memLimitMB) * 100) : 0;
+    const memLimitMB = Math.round(heapLimit / 1024 / 1024);
+    const memPct = heapLimit > 0 ? Math.round((mem.heapUsed / heapLimit) * 100) : 0;
     metricas.push({
       nome: 'Memória (Heap)',
       valor: memPct,
       unidade: '%',
-      descricao: `${memUsageMB} MB / ${memLimitMB} MB`,
+      descricao: `${memUsageMB} MB usados de ${memLimitMB} MB (limite do heap)`,
       classificacao: classificarProblema('memoria', memPct, { resolver: 60, problema: 75, emergencia: 90 })
     });
 
