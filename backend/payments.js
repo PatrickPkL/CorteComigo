@@ -165,7 +165,9 @@
       sub.updated_at = agoraISO();
     }
     DB.salvar();
-    /* Comissão de indicação: só pagamentos reais (demo nunca conta). */
+    /* Comissão de indicação: só pagamentos reais contam, e apenas depois
+       do prazo de reembolso do site (o helper em api.js ignora pagamentos
+       ainda dentro da carência; o job/lazy materializa depois). */
     try {
       var _ind = (typeof window !== 'undefined') ? window.__CC_INTERNAL : null;
       if (_ind && typeof _ind.registrarComissaoPagamento === 'function') {

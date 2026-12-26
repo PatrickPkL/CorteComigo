@@ -983,7 +983,7 @@ function handleSuperAdmin(req, res, pathname, url) {
     return readBody().then(dados => {
       const r = API.saAtualizarPrecosPlano(idParam, dados);
       json(res, 200, { ok: true, data: r });
-    }).catch(e => json(res, 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
+    }).catch(e => json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
   }
 
   /* POST /api/super-admin/planos — cria plano (CRUD de planos) */
@@ -991,7 +991,7 @@ function handleSuperAdmin(req, res, pathname, url) {
     return readBody().then(dados => {
       const r = API.saCriarPlano(dados);
       json(res, 201, { ok: true, data: r });
-    }).catch(e => json(res, 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
+    }).catch(e => json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
   }
 
   /* PUT /api/super-admin/plano/:id — edita dados do plano (CRUD) */
@@ -999,47 +999,7 @@ function handleSuperAdmin(req, res, pathname, url) {
     return readBody().then(dados => {
       const r = API.saEditarPlano(idParam, dados);
       json(res, 200, { ok: true, data: r });
-    }).catch(e => json(res, 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
-  }
-  
-  /* ---------- links de indicação ---------- */
-  if (rota === 'links' && !idParam && req.method === 'GET') {
-    try { json(res, 200, { ok: true, data: API.saListarLinks() }); }
-    catch (e) { json(res, 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
-    return;
-  }
-  if (rota === 'links' && !idParam && req.method === 'POST') {
-    return readBody().then(dados => {
-      json(res, 201, { ok: true, data: API.saCriarLink(dados) });
     }).catch(e => json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
-  }
-  if (rota === 'link' && idParam && parts[2] === undefined && req.method === 'PUT') {
-    return readBody().then(dados => {
-      json(res, 200, { ok: true, data: API.saEditarLink(idParam, dados) });
-    }).catch(e => json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
-  }
-  if (rota === 'link' && idParam && parts[2] === 'resultados' && req.method === 'GET') {
-    try { json(res, 200, { ok: true, data: API.saResultadosLink(idParam) }); }
-    catch (e) { json(res, (e && e.status) || 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
-    return;
-  }
-  if (rota === 'comissao' && idParam && req.method === 'PUT') {
-    try {
-      const r = API.saMarcarComissaoPaga(idParam, sessaoSa && sessaoSa.email);
-      json(res, 200, { ok: true, data: r });
-    } catch (e) {
-      json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' });
-    }
-    return;
-  }
-  if (rota === 'link' && idParam && parts[2] === 'comissoes' && parts[3] === 'pagar' && req.method === 'POST') {
-    try {
-      const r = API.saPagarComissoesLink(idParam, sessaoSa && sessaoSa.email);
-      json(res, 200, { ok: true, data: r });
-    } catch (e) {
-      json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' });
-    }
-    return;
   }
   
   /* DELETE /api/super-admin/plano/:id — exclui plano (se não estiver em uso) */
@@ -1085,7 +1045,7 @@ function handleSuperAdmin(req, res, pathname, url) {
   /* GET /api/super-admin/loja/:id */
   if (rota === 'loja' && idParam && parts[2] === undefined && req.method === 'GET') {
     try { const r = API.saDetalheLoja(idParam); json(res, 200, { ok: true, data: r }); }
-    catch (e) { json(res, 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
+    catch (e) { json(res, (e && e.status) || 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
     return;
   }
 
@@ -1094,13 +1054,13 @@ function handleSuperAdmin(req, res, pathname, url) {
     return readBody().then(dados => {
       const r = API.saAtualizarPlano(idParam, dados);
       json(res, 200, { ok: true, data: r });
-    }).catch(e => json(res, 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
+    }).catch(e => json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
   }
 
   /* DELETE /api/super-admin/loja/:id */
   if (rota === 'loja' && idParam && parts[2] === undefined && req.method === 'DELETE') {
     try { const r = API.saExcluirLoja(idParam); json(res, 200, { ok: true, data: r }); }
-    catch (e) { json(res, 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
+    catch (e) { json(res, (e && e.status) || 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
     return;
   }
 
@@ -1119,7 +1079,7 @@ function handleSuperAdmin(req, res, pathname, url) {
     return readBody().then(dados => {
       const r = API.saResponderTicket(idParam, dados);
       json(res, 200, { ok: true, data: r });
-    }).catch(e => json(res, 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
+    }).catch(e => json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
   }
 
   /* GET /api/super-admin/reembolsos?status=EM_ANALISE|REEMBOLSADO|todos
@@ -1170,71 +1130,65 @@ function handleSuperAdmin(req, res, pathname, url) {
     return readBody().then(dados => {
       const r = API.saResolverDenuncia(idParam, dados);
       json(res, 200, { ok: true, data: r });
-    }).catch(e => json(res, 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
+    }).catch(e => json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
   }
 
   /* ---------------- bot atendente + chats (super-admin) ---------------- */
 
   /* GET /api/super-admin/bot — config atual */
   if (rota === 'bot' && !idParam && req.method === 'GET') {
-    try { const r = Bot.saBotConfig(); json(res, 200, { ok: true, data: r }); }
-    catch (e) { json(res, 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
-    return;
+    return void Promise.resolve().then(function() { return Bot.saBotConfig(); })
+      .then(function(r) { json(res, 200, { ok: true, data: r }); })
+      .catch(function(e) { json(res, (e && e.status) || 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); });
   }
 
   /* PUT /api/super-admin/bot — salva config */
   if (rota === 'bot' && !idParam && req.method === 'PUT') {
-    return readBody().then(dados => {
-      const r = Bot.saBotSalvar(dados);
-      json(res, 200, { ok: true, data: r });
-    }).catch(e => json(res, 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
+    return readBody().then(function(dados) { return Bot.saBotSalvar(dados); })
+      .then(function(r) { json(res, 200, { ok: true, data: r }); })
+      .catch(function(e) { json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); });
   }
 
   /* POST /api/super-admin/bot/verificar — testa a config (sem salvar) */
   if (rota === 'bot' && idParam === 'verificar' && req.method === 'POST') {
-    return readBody().then(dados => {
-      const r = Bot.saBotVerificar(dados);
-      json(res, 200, { ok: true, data: r });
-    }).catch(e => json(res, 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
+    return readBody().then(function(dados) { return Bot.saBotVerificar(dados); })
+      .then(function(r) { json(res, 200, { ok: true, data: r }); })
+      .catch(function(e) { json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); });
   }
 
   /* POST /api/super-admin/bot/testar — dispara processamento manual */
   if (rota === 'bot' && idParam === 'testar' && req.method === 'POST') {
-    return readBody().then(dados => {
-      const r = Bot.saBotTestar(dados);
-      json(res, 200, { ok: true, data: r });
-    }).catch(e => json(res, 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
+    return readBody().then(function(dados) { return Bot.saBotTestar(dados); })
+      .then(function(r) { json(res, 200, { ok: true, data: r }); })
+      .catch(function(e) { json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); });
   }
 
   /* GET /api/super-admin/bot/historico */
   if (rota === 'bot' && idParam === 'historico' && req.method === 'GET') {
-    try {
-      const r = Bot.saBotHistorico();
-      json(res, 200, { ok: true, data: r });
-    } catch (e) { json(res, 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
-    return;
+    return void Promise.resolve().then(function() { return Bot.saBotHistorico(); })
+      .then(function(r) { json(res, 200, { ok: true, data: r }); })
+      .catch(function(e) { json(res, (e && e.status) || 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); });
   }
 
   /* DELETE /api/super-admin/bot/historico */
   if (rota === 'bot' && idParam === 'historico' && req.method === 'DELETE') {
-    try { const r = Bot.saBotLimparHistorico(); json(res, 200, { ok: true, data: r }); }
-    catch (e) { json(res, 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
-    return;
+    return void Promise.resolve().then(function() { return Bot.saBotLimparHistorico(); })
+      .then(function(r) { json(res, 200, { ok: true, data: r }); })
+      .catch(function(e) { json(res, (e && e.status) || 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); });
   }
 
   /* GET /api/super-admin/chats */
   if (rota === 'chats' && !idParam && req.method === 'GET') {
-    try { const r = Bot.saChatsListar(); json(res, 200, { ok: true, data: r }); }
-    catch (e) { json(res, 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
-    return;
+    return void Promise.resolve().then(function() { return Bot.saChatsListar(); })
+      .then(function(r) { json(res, 200, { ok: true, data: r }); })
+      .catch(function(e) { json(res, (e && e.status) || 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); });
   }
 
   /* POST /api/super-admin/chats/:id/responder */
   if (rota === 'chats' && idParam && parts[2] === 'responder' && req.method === 'POST') {
-    return readBody().then(dados => {
-      const r = Bot.saChatsResponder(idParam, dados.texto);
-      json(res, 200, { ok: true, data: r });
-    }).catch(e => json(res, 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
+    return readBody().then(function(dados) { return Bot.saChatsResponder(idParam, dados.texto); })
+      .then(function(r) { json(res, 200, { ok: true, data: r }); })
+      .catch(function(e) { json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); });
   }
 
   /* GET /api/super-admin/situacao */
@@ -1247,9 +1201,10 @@ function handleSuperAdmin(req, res, pathname, url) {
   /* GET /api/super-admin/logs?tipo=erro&horas=24 */
   if (rota === 'logs' && !idParam && req.method === 'GET') {
     try {
-      const url = new URL(req.url, 'http://localhost');
-      const tipo = url.searchParams.get('tipo') || 'erro';
-      const horas = parseInt(url.searchParams.get('horas') || '24', 10);
+      const qsLogs = new URL(url, 'http://localhost').searchParams;
+      const tipo = qsLogs.get('tipo') || 'erro';
+      const horasBrutas = parseInt(qsLogs.get('horas') || '24', 10);
+      const horas = (isFinite(horasBrutas) && horasBrutas > 0) ? Math.min(horasBrutas, 24 * 365) : 24;
       const r = API.saLogs(tipo, horas);
       json(res, 200, { ok: true, data: r });
     } catch (e) { json(res, 500, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }); }
@@ -2108,6 +2063,25 @@ function iniciarKeepAliveProprio() {
       }
     }
     agendarJob('trials', vencerTrialsExpirados, 30 * 60 * 1000);
+  }
+
+  /* Job de indicações: um pagamento real só vira assinante qualificado e
+     gera comissão depois do prazo de reembolso do site (7 dias, CDC art.
+     49). Roda no boot e a cada 30 minutos; a tela de resultados também
+     materializa sob demanda. Idempotente por pagamento. */
+  {
+    async function amadurecerIndicacoes() {
+      try {
+        const internos = global.__CC_INTERNAL || {};
+        if (typeof internos.madurarComissoesIndicacao === 'function') {
+          const r = internos.madurarComissoesIndicacao();
+          if (r && r.criadas) console.log('[indicacoes] comissões liberadas após carência: ' + r.criadas);
+        }
+      } catch (e) {
+        console.error('[indicacoes][job]', e);
+      }
+    }
+    agendarJob('indicacoes', amadurecerIndicacoes, 30 * 60 * 1000);
   }
 
   try {

@@ -71,6 +71,9 @@
 
   <div class="links-toolbar">
     <button type="button" class="sa-btn-novo" id="btn-criar-link">+ Criar link</button>
+    <input type="search" class="sa-input links-busca" id="filtro-nome-link"
+      placeholder="Filtrar por nome..." aria-label="Filtrar links por nome"
+      autocomplete="off" spellcheck="false">
   </div>
 
   <div class="sa-card">
@@ -80,11 +83,12 @@
           <tr>
             <th>Nome do link</th>
             <th>Link</th>
+            <th>Assinantes qualificados</th>
             <th>Ações</th>
           </tr>
         </thead>
         <tbody id="tbody-links">
-          <tr><td colspan="3" class="sa-loading">Carregando...</td></tr>
+          <tr><td colspan="4" class="sa-loading">Carregando...</td></tr>
         </tbody>
       </table>
     </div>

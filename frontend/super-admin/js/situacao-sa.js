@@ -80,11 +80,14 @@ document.addEventListener('DOMContentLoaded', function () {
           if (data && data.error) showToast(data.error, 'error');
           return;
         }
-        metricasData = data.metricas || [];
-        renderResumo(data.resumo || {});
+        /* A rota devolve { ok, data: { status_geral, timestamp, metricas, resumo } }. */
+        var payload = (data.data && (data.data.metricas || data.data.resumo || data.data.status_geral))
+          ? data.data : data;
+        metricasData = payload.metricas || [];
+        renderResumo(payload.resumo || {});
         renderMetricas();
-        renderBadgeGeral(data.status_geral || 'leve');
-        ultimaAtualizacaoEl.textContent = 'Atualizado: ' + formatarDataBR(data.timestamp);
+        renderBadgeGeral(payload.status_geral || 'leve');
+        if (ultimaAtualizacaoEl) ultimaAtualizacaoEl.textContent = 'Atualizado: ' + formatarDataBR(payload.timestamp);
       })
       .catch(function () {
         showToast('Erro ao carregar situação.', 'error');

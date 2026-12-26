@@ -1932,7 +1932,7 @@ async function botTestar(dados) {
     avisoHtml,
     envioDemo: entrada.simulado ? {
       para: entrada.de,
-      assuntoResposta: 'Re: ' + String(dados.subject || '').trim()
+      assuntoResposta: 'Re: ' + assunto
     } : null
   };
 }
@@ -2040,7 +2040,7 @@ async function saBotTestar(dados) {
     avisoHtml,
     envioDemo: entrada.simulado ? {
       para: entrada.de,
-      assuntoResposta: 'Re: ' + String(dados.subject || '').trim()
+      assuntoResposta: 'Re: ' + assunto
     } : null
   };
 }

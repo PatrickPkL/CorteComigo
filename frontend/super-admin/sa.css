@@ -826,7 +826,16 @@ p.sa-hint {
 .links-toolbar {
   display: flex;
   justify-content: flex-start;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
   margin-bottom: 16px;
+}
+.links-busca.sa-input {
+  width: 320px;
+  max-width: 100%;
+  min-width: 200px;
+  flex: 1 1 240px;
 }
 .links-url {
   display: inline-block;

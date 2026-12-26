@@ -102,7 +102,8 @@ document.addEventListener('DOMContentLoaded', function () {
 
     document.getElementById('stat-visitas').textContent = resumo.visitas || 0;
     document.getElementById('stat-visitantes').textContent = resumo.visitantes_unicos || 0;
-    document.getElementById('stat-cadastros').textContent = resumo.cadastros || 0;
+    document.getElementById('stat-cadastros').textContent =
+      resumo.assinantes_qualificados != null ? resumo.assinantes_qualificados : (resumo.cadastros || 0);
     document.getElementById('stat-pendentes').textContent = brl(resumo.pendentes_cents);
     document.getElementById('stat-devido').textContent = brl(resumo.total_devido_cents);
     document.getElementById('stat-pagas').textContent = brl(resumo.pagas_cents);
@@ -123,31 +124,51 @@ document.addEventListener('DOMContentLoaded', function () {
     var tbody = document.getElementById('tbody-cadastros');
     tbody.innerHTML = '';
     if (!lista.length) {
-      tbody.appendChild(vazio(4, 'Nenhum barbeiro cadastrado por este link ainda.'));
+      tbody.appendChild(vazio(7, 'Nenhum assinante qualificado por este link ainda. O assinante entra após 7 dias do pagamento.'));
       return;
     }
     lista.forEach(function (c) {
       var tr = document.createElement('tr');
+
       var tdLoja = document.createElement('td');
-      tdLoja.textContent = c.loja_nome || '—';
+      tdLoja.textContent = c.loja_nome || '-';
+
       var tdDono = document.createElement('td');
-      tdDono.textContent = c.dono_nome || '—';
+      tdDono.textContent = c.dono_nome || '-';
       if (c.dono_email) {
         var email = document.createElement('div');
         email.className = 'sa-data';
         email.textContent = c.dono_email;
         tdDono.appendChild(email);
       }
-      var tdVisita = document.createElement('td');
-      tdVisita.className = 'sa-data';
-      tdVisita.textContent = dataHora(c.primeira_visita);
-      var tdCadastro = document.createElement('td');
-      tdCadastro.className = 'sa-data';
-      tdCadastro.textContent = dataHora(c.atribuido_em);
+
+      var tdPlano = document.createElement('td');
+      tdPlano.textContent = c.plano_nome || '-';
+
+      var tdValor = document.createElement('td');
+      tdValor.textContent = brl(c.valor_pago_cents);
+
+      var tdPago = document.createElement('td');
+      tdPago.className = 'sa-data';
+      tdPago.textContent = dataHora(c.pago_em);
+
+      var tdQualificado = document.createElement('td');
+      tdQualificado.className = 'sa-data';
+      tdQualificado.textContent = dataHora(c.qualificado_em);
+
+      var tdStatus = document.createElement('td');
+      var badge = document.createElement('span');
+      badge.className = 'badge badge-paga';
+      badge.textContent = 'qualificado';
+      tdStatus.appendChild(badge);
+
       tr.appendChild(tdLoja);
       tr.appendChild(tdDono);
-      tr.appendChild(tdVisita);
-      tr.appendChild(tdCadastro);
+      tr.appendChild(tdPlano);
+      tr.appendChild(tdValor);
+      tr.appendChild(tdPago);
+      tr.appendChild(tdQualificado);
+      tr.appendChild(tdStatus);
       tbody.appendChild(tr);
     });
   }
@@ -258,7 +279,10 @@ document.addEventListener('DOMContentLoaded', function () {
           return;
         }
         var qtd = (ret.data && ret.data.quantidade) || 0;
-        showToast(qtd + ' comissão(ões) marcada(s) como paga(s).');
+        var aguardando = (ret.data && ret.data.aguardando_carencia) || 0;
+        var msg = qtd + ' comissão(ões) marcada(s) como paga(s).';
+        if (aguardando > 0) msg += ' ' + aguardando + ' aguardando o prazo de reembolso.';
+        showToast(msg);
         carregar();
       })
       .catch(function () {

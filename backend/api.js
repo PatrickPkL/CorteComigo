@@ -54,6 +54,19 @@ window.API = (function () {
     return m;
   }
 
+  /* chave (normalizada em String) -> único item, primeiro que casa. */
+  function _umStr(arr, chave) {
+    var m = new Map();
+    if (!arr) return m;
+    for (var i = 0; i < arr.length; i++) {
+      var o = arr[i];
+      if (o == null || o[chave] == null) continue;
+      var k = String(o[chave]);
+      if (!m.has(k)) m.set(k, o);
+    }
+    return m;
+  }
+
   /* Igual a _idx, mas com a chave normalizada em String. Preserva a
      comparação frouxa (==) usada nos filtros por id, sem depender do
      tipo exato (UUID string, número etc.). */
@@ -4767,10 +4780,9 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
   /* ================= REEMBOLSOS (CDC art. 49 · 7 dias) =================
      Ciclo de vida do pedido:
        PENDENTE_GMAIL → criado no envio do relatório pelo site.
-                        OCULTO na lista do Super Admin (a listagem
-                        filtra status = 'EM_ANALISE', então este
-                        status nunca casa — o default
-                        visible_to_admin = TRUE permanece honesto).
+                        OCULTO no Super Admin (listagem e ações ignoram
+                        este status via _reembolsoVisivelAoAdmin; o
+                        default visible_to_admin = TRUE permanece honesto).
        EM_ANALISE     → o barbeiro confirmou o envio pelo Gmail
                         (confirmarEnvioGmail). Vira visível ao
                         Super Admin.
@@ -4814,6 +4826,10 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
      `visible_to_admin` chega como boolean (memória/PostgreSQL) ou como
      0/1 (JSON cru); comparar com `=== 0` deixava passar a linha oculta. */
   function _reembolsoVisivelAoAdmin(r) {
+    if (!r) return false;
+    /* PENDENTE_GMAIL fica oculto do Super Admin (lista e ações) até o
+       barbeiro confirmar o envio do e-mail (-> EM_ANALISE). */
+    if (r.status === 'PENDENTE_GMAIL') return false;
     return !(r.visible_to_admin === false || r.visible_to_admin === 0
       || r.visible_to_admin === '0' || r.visible_to_admin === 'false'
       || r.visible_to_admin === null || r.visible_to_admin === undefined);
@@ -5051,6 +5067,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
   function saOcultarReembolso(id) {
     const r = (_db().reembolsos || []).find(x => x.id == id);
     if (!r) err(404, 'Pedido de reembolso não encontrado.');
+    if (!_reembolsoVisivelAoAdmin(r)) err(404, 'Pedido de reembolso não encontrado.');
     r.visible_to_admin = false;
     r.updated_at = agoraISO();
     DB.salvar();
@@ -5493,46 +5510,114 @@ function enviarSolicitacaoLGPD(dados) {
     }
   }
 
+  /* Prazo de carência da indicação = prazo de reembolso do site
+     (CDC art. 49). Um pagamento só qualifica o assinante e libera a
+     comissão depois que esse prazo passa sem estorno. */
+  var _INDICACAO_CARENCIA_MS = REEMBOLSO_DIAS * 24 * 60 * 60 * 1000;
+
+  function _pagamentoIndicacaoMaduro(pag, agoraMs) {
+    if (!pag || pag.provider === 'demo' || pag.status !== 'paid') return false;
+    var pagoMs = Date.parse(pag.paid_at || '');
+    if (!isFinite(pagoMs)) return false;
+    return (pagoMs + _INDICACAO_CARENCIA_MS) <= (agoraMs == null ? Date.now() : agoraMs);
+  }
+
+  function _pagamentoIndicacaoQualificado(pag, agoraMs) {
+    return _pagamentoIndicacaoMaduro(pag, agoraMs) && !pag.refunded_at;
+  }
+
+  function _novoRegistroComissao(link, pag) {
+    var base = Math.max(0, Math.round(Number(pag.amount_cents) || 0));
+    var pct = Number(link && link.commission_pct);
+    if (!isFinite(pct) || pct <= 0) return null;
+    return {
+      id: DB.proximoId(),
+      payment_id: pag.id,
+      link_id: link.id,
+      barbershop_id: pag.barbershop_id,
+      plan_id: pag.plan_id || null,
+      base_amount_cents: base,
+      commission_pct: pct,
+      commission_cents: Math.round(base * pct / 100),
+      status: 'pendente',
+      paid_at: null,
+      paid_by: null,
+      canceled_at: null,
+      cancel_reason: null,
+      created_at: agoraISO(),
+      updated_at: agoraISO()
+    };
+  }
+
   /* Interno: chamado pelo payments.js depois de aplicar um pagamento.
-     Comissão = valor bruto pago × percentual do link, congelados agora. */
+     Comissão = valor bruto pago × percentual do link, congelados agora,
+     mas só é registrada após o prazo de reembolso (job/lazy também
+     materializa pagamentos que amadureceram depois). */
   function _registrarComissaoPagamento(pag) {
     try {
-      if (!pag || !pag.id || pag.provider === 'demo') return false;
-      if (pag.status !== 'paid' || pag.refunded_at) return false;
+      if (!pag || !pag.id) return false;
+      if (!_pagamentoIndicacaoQualificado(pag)) return false;
       var db = _db();
       db.referral_commissions = db.referral_commissions || [];
-      if (db.referral_commissions.some(function(c) { return c.payment_id === pag.id; })) return false;
+      if (db.referral_commissions.some(function(c) { return String(c.payment_id) === String(pag.id); })) return false;
       var attr = (db.referral_attributions || []).find(function(a) {
-        return a.barbershop_id === pag.barbershop_id;
+        return String(a.barbershop_id) === String(pag.barbershop_id);
       });
       if (!attr) return false;
       var link = (db.referral_links || []).find(function(l) { return l.id === attr.link_id; });
       if (!link) return false;
-      var base = Math.max(0, Math.round(Number(pag.amount_cents) || 0));
-      var pct = Number(link.commission_pct);
-      if (!isFinite(pct) || pct <= 0) return false;
-      db.referral_commissions.push({
-        id: DB.proximoId(),
-        payment_id: pag.id,
-        link_id: link.id,
-        barbershop_id: pag.barbershop_id,
-        plan_id: pag.plan_id || null,
-        base_amount_cents: base,
-        commission_pct: pct,
-        commission_cents: Math.round(base * pct / 100),
-        status: 'pendente',
-        paid_at: null,
-        paid_by: null,
-        canceled_at: null,
-        cancel_reason: null,
-        created_at: agoraISO(),
-        updated_at: agoraISO()
-      });
+      var com = _novoRegistroComissao(link, pag);
+      if (!com) return false;
+      db.referral_commissions.push(com);
       DB.salvar('referral_commissions');
       return true;
     } catch (e) {
       console.error('[indicacao] falha ao registrar comissão:', e && (e.error || e.message));
       return false;
+    }
+  }
+
+  /* Interno (job + leitura da tela de resultados): cria as comissões
+     dos pagamentos reais que já cumpriram o prazo de reembolso e ainda
+     não têm comissão. Idempotente por payment_id. */
+  function _madurarComissoesIndicacao(linkIdFiltro) {
+    try {
+      var db = _db();
+      db.referral_commissions = db.referral_commissions || [];
+      var existentes = new Set();
+      db.referral_commissions.forEach(function(c) {
+        if (c && c.payment_id != null) existentes.add(String(c.payment_id));
+      });
+      var attrsPorLoja = new Map();
+      (db.referral_attributions || []).forEach(function(a) {
+        if (a && a.barbershop_id != null) attrsPorLoja.set(String(a.barbershop_id), a);
+      });
+      var linksPorId = new Map();
+      (db.referral_links || []).forEach(function(l) {
+        if (l && l.id != null) linksPorId.set(String(l.id), l);
+      });
+      var agoraMs = Date.now();
+      var criadas = 0;
+      (db.payments || []).forEach(function(pag) {
+        if (!pag || pag.id == null) return;
+        if (existentes.has(String(pag.id))) return;
+        if (!_pagamentoIndicacaoQualificado(pag, agoraMs)) return;
+        var attr = attrsPorLoja.get(String(pag.barbershop_id));
+        if (!attr) return;
+        if (linkIdFiltro != null && String(attr.link_id) !== String(linkIdFiltro)) return;
+        var link = linksPorId.get(String(attr.link_id));
+        if (!link) return;
+        var com = _novoRegistroComissao(link, pag);
+        if (!com) return;
+        db.referral_commissions.push(com);
+        existentes.add(String(pag.id));
+        criadas++;
+      });
+      if (criadas > 0) DB.salvar('referral_commissions');
+      return { criadas: criadas };
+    } catch (e) {
+      console.error('[indicacao] falha ao amadurecer comissões:', e && (e.error || e.message));
+      return { criadas: 0 };
     }
   }
 
@@ -5544,7 +5629,7 @@ function enviarSolicitacaoLGPD(dados) {
       if (!paymentId) return false;
       var db = _db();
       var com = (db.referral_commissions || []).find(function(c) {
-        return c.payment_id === paymentId;
+        return String(c.payment_id) === String(paymentId);
       });
       if (!com || com.status === 'cancelada') return false;
       com.status = 'cancelada';
@@ -5567,11 +5652,39 @@ function enviarSolicitacaoLGPD(dados) {
     return Math.round(pct * 100) / 100;
   }
 
+  /* Conta assinantes qualificados (lojas distintas com pagamento real
+     já passado do prazo de reembolso e não estornado) por link_id. */
+  function _mapaAssinantesQualificados(db, agoraMs) {
+    var attrsPorLoja = new Map();
+    (db.referral_attributions || []).forEach(function(a) {
+      if (a && a.barbershop_id != null) attrsPorLoja.set(String(a.barbershop_id), a);
+    });
+    var vistos = new Set();
+    var mapa = {};
+    (db.payments || []).forEach(function(pag) {
+      if (!_pagamentoIndicacaoQualificado(pag, agoraMs)) return;
+      var attr = attrsPorLoja.get(String(pag.barbershop_id));
+      if (!attr || attr.link_id == null) return;
+      var chave = String(attr.link_id) + '|' + String(attr.barbershop_id);
+      if (vistos.has(chave)) return;
+      vistos.add(chave);
+      var id = String(attr.link_id);
+      mapa[id] = (mapa[id] || 0) + 1;
+    });
+    return mapa;
+  }
+
   function saListarLinks() {
-    return (_db().referral_links || [])
+    var db = _db();
+    var porLink = _mapaAssinantesQualificados(db, Date.now());
+    return (db.referral_links || [])
       .slice()
       .sort(function(a, b) { return String(b.created_at).localeCompare(String(a.created_at)); })
-      .map(_linkPublico);
+      .map(function(l) {
+        var pub = _linkPublico(l);
+        pub.assinantes_qualificados = porLink[String(l.id)] || 0;
+        return pub;
+      });
   }
 
   function saCriarLink(dados) {
@@ -5592,7 +5705,7 @@ function enviarSolicitacaoLGPD(dados) {
       updated_at: agoraISO()
     };
     db.referral_links.push(link);
-    DB.salvar();
+    DB.salvar('referral_links');
     return _linkPublico(link);
   }
 
@@ -5611,7 +5724,7 @@ function enviarSolicitacaoLGPD(dados) {
     }
     if (typeof dados.active !== 'undefined') link.active = dados.active ? 1 : 0;
     link.updated_at = agoraISO();
-    DB.salvar();
+    DB.salvar('referral_links');
     return _linkPublico(link);
   }
 
@@ -5620,19 +5733,66 @@ function enviarSolicitacaoLGPD(dados) {
     var link = (db.referral_links || []).find(function(l) { return l.id == id; });
     if (!link) err(404, 'Link não encontrado.');
 
+    /* Materializa comissões que já cumpriram a carência (idempotente). */
+    _madurarComissoesIndicacao(link.id);
+    db = _db();
+    var agoraMs = Date.now();
+
     var visitas = (db.referral_visits || []).filter(function(v) { return v.link_id == link.id; });
     var visitantes = {};
     visitas.forEach(function(v) { visitantes[v.visitor_hash] = true; });
     var atribuicoes = (db.referral_attributions || []).filter(function(a) { return a.link_id == link.id; });
-    var comissoes = (db.referral_commissions || []).filter(function(c) { return c.link_id == link.id; });
+    var pagamentosPorLoja = _idxStr(db.payments, 'barbershop_id');
+    var pagamentosPorId = _umStr(db.payments, 'id');
+    var comissoes = (db.referral_commissions || []).filter(function(c) {
+      if (c.link_id != link.id) return false;
+      var pag = pagamentosPorId.get(String(c.payment_id));
+      return !!pag && _pagamentoIndicacaoMaduro(pag, agoraMs);
+    });
     var usuariosPorId = _um(db.users, 'id');
     var lojasPorId = _um(db.barbershops, 'id');
     var planosPorId = _um(db.plans, 'id');
 
+    /* Assinantes qualificados: uma linha por loja/pessoa atribuída ao
+       link que já tem pagamento real, não estornado e passado o prazo
+       de reembolso. O primeiro pagamento qualificado marca a entrada. */
+    var cadastros = [];
+    atribuicoes.forEach(function(a) {
+      var pagos = (pagamentosPorLoja.get(String(a.barbershop_id)) || [])
+        .filter(function(pag) { return _pagamentoIndicacaoQualificado(pag, agoraMs); })
+        .sort(function(x, y) { return Date.parse(x.paid_at) - Date.parse(y.paid_at); });
+      if (!pagos.length) return;
+      var pag = pagos[0];
+      var loja = lojasPorId.get(a.barbershop_id);
+      var dono = usuariosPorId.get(a.user_id);
+      var plano = pag.plan_id ? planosPorId.get(pag.plan_id) : null;
+      var pagoMs = Date.parse(pag.paid_at);
+      cadastros.push({
+        loja_id: a.barbershop_id,
+        loja_nome: loja ? loja.name : '—',
+        dono_nome: dono ? dono.name : '—',
+        dono_email: dono ? dono.email : '',
+        plano_nome: plano ? plano.name : '—',
+        valor_pago_cents: Number(pag.amount_cents) || 0,
+        pago_em: pag.paid_at,
+        qualificado_em: new Date(pagoMs + _INDICACAO_CARENCIA_MS).toISOString(),
+        pagamento_id: pag.id,
+        primeira_visita: a.first_click_at,
+        atribuido_em: a.attributed_at,
+        status: 'qualificado'
+      });
+    });
+    cadastros.sort(function(a, b) {
+      return String(b.qualificado_em).localeCompare(String(a.qualificado_em));
+    });
+
     var resumo = {
       visitas: visitas.length,
       visitantes_unicos: Object.keys(visitantes).length,
-      cadastros: atribuicoes.length,
+      cadastros: cadastros.length,
+      assinantes_qualificados: cadastros.length,
+      cadastros_total: atribuicoes.length,
+      aguardando_qualificacao: Math.max(0, atribuicoes.length - cadastros.length),
       comissoes: comissoes.length,
       pendentes_cents: 0,
       pagas_cents: 0,
@@ -5646,21 +5806,6 @@ function enviarSolicitacaoLGPD(dados) {
       else if (c.status === 'cancelada') resumo.canceladas_cents += valor;
     });
     resumo.total_devido_cents = resumo.pendentes_cents + resumo.pagas_cents;
-
-    var cadastros = atribuicoes.map(function(a) {
-      var loja = lojasPorId.get(a.barbershop_id);
-      var dono = usuariosPorId.get(a.user_id);
-      return {
-        loja_id: a.barbershop_id,
-        loja_nome: loja ? loja.name : '—',
-        dono_nome: dono ? dono.name : '—',
-        dono_email: dono ? dono.email : '',
-        primeira_visita: a.first_click_at,
-        atribuido_em: a.attributed_at
-      };
-    }).sort(function(a, b) {
-      return String(b.atribuido_em).localeCompare(String(a.atribuido_em));
-    });
 
     var listaComissoes = comissoes.map(function(c) {
       var loja = lojasPorId.get(c.barbershop_id);
@@ -5692,34 +5837,71 @@ function enviarSolicitacaoLGPD(dados) {
   }
 
   function saMarcarComissaoPaga(id, pagoPor) {
-    var com = (_db().referral_commissions || []).find(function(c) { return c.id == id; });
+    var db = _db();
+    var com = (db.referral_commissions || []).find(function(c) { return c.id == id; });
     if (!com) err(404, 'Comissão não encontrada.');
     if (com.status === 'cancelada') err(409, 'Comissão cancelada por estorno não pode ser paga.');
     if (com.status === 'paga') return { id: com.id, status: com.status };
+    var pag = (db.payments || []).find(function(p) { return String(p.id) === String(com.payment_id); });
+    if (!pag) err(409, 'Pagamento da comissão não encontrado.');
+    if (pag.provider === 'demo') err(409, 'Pagamento de demonstração não gera comissão.');
+    if (pag.refunded_at) {
+      _cancelarComissaoPagamento(pag, 'estorno');
+      err(409, 'Pagamento estornado: comissão cancelada.');
+    }
+    if (!_pagamentoIndicacaoQualificado(pag)) {
+      if (pag.status !== 'paid') err(409, 'A comissão só pode ser paga após a confirmação do pagamento.');
+      err(409, 'A comissão só pode ser paga após o prazo de reembolso de ' + REEMBOLSO_DIAS + ' dias.');
+    }
     com.status = 'paga';
     com.paid_at = agoraISO();
     com.paid_by = String(pagoPor || 'super-admin').slice(0, 255);
     com.updated_at = agoraISO();
-    DB.salvar();
+    DB.salvar('referral_commissions');
     return { id: com.id, status: com.status };
   }
 
   function saPagarComissoesLink(id, pagoPor) {
-    var link = (_db().referral_links || []).find(function(l) { return l.id == id; });
+    var db = _db();
+    var link = (db.referral_links || []).find(function(l) { return l.id == id; });
     if (!link) err(404, 'Link não encontrado.');
-    var pendentes = (_db().referral_commissions || []).filter(function(c) {
+    _madurarComissoesIndicacao(link.id);
+    db = _db();
+    var pendentes = (db.referral_commissions || []).filter(function(c) {
       return c.link_id == link.id && c.status === 'pendente';
     });
+    var pagamentosPorId = _umStr(db.payments, 'id');
+    var momento = agoraISO();
     var total = 0;
+    var quantidade = 0;
+    var aguardando = 0;
+    var canceladas = 0;
     pendentes.forEach(function(c) {
+      var pag = pagamentosPorId.get(String(c.payment_id));
+      if (pag && pag.refunded_at) {
+        c.status = 'cancelada';
+        c.canceled_at = momento;
+        c.cancel_reason = 'estorno';
+        c.updated_at = momento;
+        canceladas++;
+        return;
+      }
+      if (!_pagamentoIndicacaoQualificado(pag)) { aguardando++; return; }
       c.status = 'paga';
-      c.paid_at = agoraISO();
+      c.paid_at = momento;
       c.paid_by = String(pagoPor || 'super-admin').slice(0, 255);
-      c.updated_at = agoraISO();
+      c.updated_at = momento;
+      quantidade++;
       total += Number(c.commission_cents) || 0;
     });
-    if (pendentes.length) DB.salvar();
-    return { ok: true, quantidade: pendentes.length, total_cents: total };
+    if (quantidade || canceladas) DB.salvar('referral_commissions');
+    return {
+      ok: true,
+      quantidade: quantidade,
+      total_cents: total,
+      aguardando_carencia: aguardando,
+      canceladas: canceladas
+    };
   }
 
   /* Funções internas fora do roteador RPC (usadas pelo job diário do server.js) */
@@ -5730,6 +5912,7 @@ function enviarSolicitacaoLGPD(dados) {
   window.__CC_INTERNAL.atribuirIndicacao = _atribuirIndicacao;
   window.__CC_INTERNAL.registrarComissaoPagamento = _registrarComissaoPagamento;
   window.__CC_INTERNAL.cancelarComissaoPagamento = _cancelarComissaoPagamento;
+  window.__CC_INTERNAL.madurarComissoesIndicacao = _madurarComissoesIndicacao;
 
   /* Aplica o cache curto só nas leituras públicas. O resultado é idêntico;
      a diferença é que requisições repetidas (catálogo, salão, busca) não

@@ -11,6 +11,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
   var tbody = document.getElementById('tbody-links');
   var btnCriar = document.getElementById('btn-criar-link');
+  var inputFiltro = document.getElementById('filtro-nome-link');
   var btnSair = document.getElementById('btn-sair');
   var modal = document.getElementById('modal-link');
   var form = document.getElementById('form-link');
@@ -23,6 +24,13 @@ document.addEventListener('DOMContentLoaded', function () {
   var btnSalvar = document.getElementById('btn-salvar-link');
 
   var editandoId = null;
+  var todosLinks = [];
+
+  function normalizarTexto(v) {
+    return String(v == null ? '' : v)
+      .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+      .toLowerCase().replace(/\s+/g, ' ').trim();
+  }
 
   function urlDoLink(link) {
     if (link && link.url) return link.url;
@@ -60,7 +68,7 @@ document.addEventListener('DOMContentLoaded', function () {
     tbody.innerHTML = '';
     var tr = document.createElement('tr');
     var td = document.createElement('td');
-    td.colSpan = 3;
+    td.colSpan = 4;
     td.className = 'sa-loading';
     td.textContent = 'Carregando...';
     tr.appendChild(td);
@@ -80,11 +88,22 @@ document.addEventListener('DOMContentLoaded', function () {
           showToast(data.error, 'error');
           return;
         }
-        renderizar(data.data || []);
+        todosLinks = data.data || [];
+        aplicarFiltro();
       })
       .catch(function () {
         showToast('Erro ao carregar links.', 'error');
       });
+  }
+
+  function aplicarFiltro() {
+    var termo = normalizarTexto(inputFiltro ? inputFiltro.value : '');
+    var lista = termo
+      ? todosLinks.filter(function (link) {
+          return normalizarTexto(link && link.name).indexOf(termo) !== -1;
+        })
+      : todosLinks;
+    renderizar(lista, !!termo);
   }
 
   function vazio(colSpan, texto) {
@@ -99,10 +118,12 @@ document.addEventListener('DOMContentLoaded', function () {
     return tr;
   }
 
-  function renderizar(links) {
+  function renderizar(links, temFiltro) {
     tbody.innerHTML = '';
     if (!links.length) {
-      tbody.appendChild(vazio(3, 'Nenhum link criado ainda.'));
+      tbody.appendChild(vazio(4, temFiltro
+        ? 'Nenhum link encontrado com esse nome.'
+        : 'Nenhum link criado ainda.'));
       return;
     }
 
@@ -124,6 +145,9 @@ document.addEventListener('DOMContentLoaded', function () {
       code.className = 'links-url';
       code.textContent = urlDoLink(link);
       tdLink.appendChild(code);
+
+      var tdQualificados = document.createElement('td');
+      tdQualificados.textContent = String(Number(link.assinantes_qualificados) || 0);
 
       var tdAcoes = document.createElement('td');
       var acoes = document.createElement('div');
@@ -156,6 +180,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
       tr.appendChild(tdNome);
       tr.appendChild(tdLink);
+      tr.appendChild(tdQualificados);
       tr.appendChild(tdAcoes);
       tbody.appendChild(tr);
     });
@@ -234,6 +259,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
   if (btnCriar) btnCriar.addEventListener('click', function () { abrirModal(null); });
   if (btnFechar) btnFechar.addEventListener('click', fecharModal);
+  if (inputFiltro) inputFiltro.addEventListener('input', aplicarFiltro);
   if (form) form.addEventListener('submit', salvar);
   if (modal) {
     modal.addEventListener('click', function (ev) {
