@@ -5828,52 +5828,92 @@ function enviarSolicitacaoLGPD(dados) {
       return String(b.qualificado_em).localeCompare(String(a.qualificado_em));
     });
 
-    /* Planos assinados via link: agrupa os pagamentos qualificados (cada
-       comissão não cancelada representa um pagamento real maduro). O
-       faturamento é o valor bruto pago; a comissão é o valor do indicador. */
+    /* Planos do link: lista todos os planos ativos da plataforma (mesmo
+       com 0 assinantes) e também planos com histórico neste link que já
+       foram desativados/removidos. "assinantes" = pessoas distintas
+       (lojas) com pagamento real aprovado e não estornado via este link,
+       somando qualificados (após 7 dias) + em carência. Faturamento e
+       comissões continuam contando somente pagamentos qualificados. */
     var planosMap = new Map();
+    var planosOrdem = [];
+    function garantirItemPlano(planId) {
+      var chave = planId != null && planId !== '' ? String(planId) : '';
+      var item = planosMap.get(chave);
+      if (item) return item;
+      var plano = planId ? planosPorId.get(planId) : null;
+      item = {
+        plan_id: planId || null,
+        plano_nome: plano ? plano.name : 'Plano removido',
+        qualificadosSet: new Set(),
+        carenciaSet: new Set(),
+        pagamentos: 0,
+        faturamento_cents: 0,
+        comissao_cents: 0,
+        pendente_cents: 0,
+        paga_cents: 0
+      };
+      planosMap.set(chave, item);
+      planosOrdem.push(item);
+      return item;
+    }
+
+    var planosAtivos = (db.plans || []).filter(function(p) {
+      return p && (p.active !== false || p.is_free);
+    }).slice().sort(function(a, b) {
+      return ((Number(a.price_monthly) || 0) - (Number(b.price_monthly) || 0)) ||
+        String(a.name).localeCompare(String(b.name));
+    });
+    planosAtivos.forEach(function(p) { garantirItemPlano(p.id); });
+
     comissoes.forEach(function(c) {
       if (c.status === 'cancelada') return;
-      var chave = c.plan_id != null ? String(c.plan_id) : '';
-      var item = planosMap.get(chave);
-      var plano = c.plan_id ? planosPorId.get(c.plan_id) : null;
-      if (!item) {
-        item = {
-          plan_id: c.plan_id || null,
-          plano_nome: plano ? plano.name : 'Plano removido',
-          lojas: new Set(),
-          pagamentos: 0,
-          faturamento_cents: 0,
-          comissao_cents: 0,
-          pendente_cents: 0,
-          paga_cents: 0
-        };
-        planosMap.set(chave, item);
-      }
+      var item = garantirItemPlano(c.plan_id);
       var valor = Number(c.commission_cents) || 0;
-      item.lojas.add(String(c.barbershop_id));
       item.pagamentos++;
       item.faturamento_cents += Number(c.base_amount_cents) || 0;
       item.comissao_cents += valor;
       if (c.status === 'pendente') item.pendente_cents += valor;
       else if (c.status === 'paga') item.paga_cents += valor;
     });
-    var planos = [];
-    planosMap.forEach(function(item) {
-      planos.push({
+
+    /* Assinantes por plano: conta pessoas (lojas) atribuídas a este link
+       com pagamento real aprovado e não estornado, mesmo antes dos 7 dias. */
+    var lojasDoLink = new Set();
+    atribuicoes.forEach(function(a) {
+      if (a && a.barbershop_id != null) lojasDoLink.add(String(a.barbershop_id));
+    });
+    comissoes.forEach(function(c) {
+      if (c && c.barbershop_id != null) lojasDoLink.add(String(c.barbershop_id));
+    });
+    lojasDoLink.forEach(function(loja) {
+      (pagamentosPorLoja.get(loja) || []).forEach(function(pag) {
+        if (!pag || pag.provider === 'demo' || pag.status !== 'paid' || pag.refunded_at) return;
+        var pagoMs = Date.parse(pag.paid_at || '');
+        if (!isFinite(pagoMs)) return;
+        var item = garantirItemPlano(pag.plan_id);
+        if ((pagoMs + _INDICACAO_CARENCIA_MS) <= agoraMs) item.qualificadosSet.add(loja);
+        else item.carenciaSet.add(loja);
+      });
+    });
+
+    var planos = planosOrdem.map(function(item) {
+      var qualificados = item.qualificadosSet.size;
+      var emCarencia = 0;
+      item.carenciaSet.forEach(function(loja) {
+        if (!item.qualificadosSet.has(loja)) emCarencia++;
+      });
+      return {
         plan_id: item.plan_id,
         plano_nome: item.plano_nome,
-        assinantes: item.lojas.size,
+        assinantes: qualificados + emCarencia,
+        qualificados: qualificados,
+        em_carencia: emCarencia,
         pagamentos: item.pagamentos,
         faturamento_cents: item.faturamento_cents,
         comissao_cents: item.comissao_cents,
         pendente_cents: item.pendente_cents,
         paga_cents: item.paga_cents
-      });
-    });
-    planos.sort(function(a, b) {
-      return (b.faturamento_cents - a.faturamento_cents) ||
-        String(a.plano_nome).localeCompare(String(b.plano_nome));
+      };
     });
 
     var resumo = {
@@ -5885,7 +5925,7 @@ function enviarSolicitacaoLGPD(dados) {
       aguardando_qualificacao: Math.max(0, atribuicoes.length - cadastros.length),
       comissoes: comissoes.length,
       pagamentos_qualificados: 0,
-      planos_assinados: planos.length,
+      planos_assinados: planos.filter(function(p) { return p.assinantes > 0; }).length,
       total_gerado_cents: 0,
       total_comissao_cents: 0,
       pendentes_cents: 0,

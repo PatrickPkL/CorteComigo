@@ -145,17 +145,23 @@ document.addEventListener('DOMContentLoaded', function () {
     if (!tbody) return;
     tbody.innerHTML = '';
     if (!lista.length) {
-      tbody.appendChild(vazio(7, 'Nenhum plano assinado por este link ainda. Os dados aparecem após 7 dias do pagamento e sem estorno.'));
+      tbody.appendChild(vazio(7, 'Nenhum plano disponível para este link.'));
       return;
     }
     lista.forEach(function (p) {
       var tr = document.createElement('tr');
 
       var tdPlano = document.createElement('td');
-      tdPlano.textContent = p.plano_nome || '—';
+      tdPlano.textContent = p.plano_nome || '-';
 
       var tdAssinantes = document.createElement('td');
-      tdAssinantes.textContent = String(Number(p.assinantes) || 0);
+      var qtdAssinantes = Number(p.assinantes) || 0;
+      tdAssinantes.textContent = String(qtdAssinantes);
+      if (p.qualificados != null || p.em_carencia != null) {
+        tdAssinantes.setAttribute('title',
+          (Number(p.qualificados) || 0) + ' qualificado(s) + ' +
+          (Number(p.em_carencia) || 0) + ' em carência de 7 dias');
+      }
 
       var tdPagamentos = document.createElement('td');
       tdPagamentos.textContent = String(Number(p.pagamentos) || 0);
