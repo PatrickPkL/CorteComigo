@@ -6098,7 +6098,7 @@ function enviarSolicitacaoLGPD(dados) {
     // dependentes / funcionários
     meuCodigoEmpresa, listarDependentes, criarDependente, excluirDependente,
     loginDependente, criarContaDependente, vincularDependente,
-    sairDeDependente, desvincularDependente,
+    sairDeDependente, desvincularDependente, desvincularMinhaConta,
 
     // horários
     horariosDaLoja, salvarHorariosLoja, atualizarLinhaHorario,

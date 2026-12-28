@@ -320,7 +320,7 @@ function destinoPosLogin(usuario) {
     const n = String(pagina || '').split('/').pop().replace(/\.html$/, '');
     return ['painel', 'index', 'agendamentos', 'clientes', 'servicos',
       'profissionais', 'assinatura', 'configuracoes', 'suporte',
-      'funcionarios', 'horarios', 'relatorios'].includes(n);
+      'funcionarios', 'horarios', 'relatorios', 'relatorios-unica'].includes(n);
   };
 
   /* barbeiro ajudante (RBAC): apenas Agendamentos e Clientes */
@@ -338,7 +338,20 @@ function destinoPosLogin(usuario) {
   if (next) {
     if (usuario.role === 'dono' && ehAdmin(next)) return rotaAdmin(next);
     if (usuario.role === 'cliente' && !ehAdmin(next)) {
-      return next.startsWith('/') ? next : '/' + next;
+      /* Só aceita caminho interno do próprio site: bloqueia "//host",
+         "\host", "://" e esquemas (javascript:, data:) para não virar
+         open redirect. */
+      const bruto = String(next || '').trim();
+      if (bruto && !/^\/[\\/]/.test(bruto) && !bruto.includes('://') &&
+          !bruto.includes('\\') && !/^[a-z][a-z0-9+.-]*:/i.test(bruto)) {
+        const caminho = bruto.startsWith('/') ? bruto : '/' + bruto;
+        try {
+          const u = new URL(caminho, window.location.origin);
+          if (u.origin === window.location.origin) {
+            return u.pathname + u.search + u.hash;
+          }
+        } catch (e) { /* caminho inválido: cai no destino padrão */ }
+      }
     }
   }
   return usuario.role === 'dono' ? '/painel' : '/perfil';

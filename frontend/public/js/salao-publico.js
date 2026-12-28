@@ -9,6 +9,10 @@ document.addEventListener('DOMContentLoaded', async () => {
   const params = new URLSearchParams(window.location.search);
   const lojaId = params.get('id') || '';
 
+  /* Sem id não existe salão para carregar: vai direto ao catálogo, sem
+     disparar GET/RPC fadados ao 404. */
+  if (!lojaId) { window.location.replace('/catalogo'); return; }
+
   /* Caminho rápido: GET público cacheável (assíncrono, não congela a tela).
      Se o servidor ainda não tiver o endpoint, cai no pacote antigo via RPC
      e, por último, no modo individual. */
@@ -27,6 +31,13 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (resp.ok) {
       const j = await resp.json();
       if (j && j.ok && j.data) pacote = j.data;
+    } else if (resp.status === 404) {
+      /* O servidor atual responde 404 em JSON quando o salão não existe;
+         nesse caso não adianta repetir a mesma busca pelos fallbacks.
+         (Um 404 sem JSON é de servidor antigo sem a rota: mantém fallback.) */
+      let j = null;
+      try { j = await resp.json(); } catch (e) { /* não era JSON */ }
+      if (j && j.ok === false) { window.location.replace('/catalogo'); return; }
     }
   } catch (e) { /* sem endpoint/rede: fallback abaixo */ }
 
@@ -46,7 +57,7 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
   if (!loja) {
     try { loja = API.getLoja(lojaId); }
-    catch (e) { window.location.href = '/catalogo'; return; }
+    catch (e) { window.location.replace('/catalogo'); return; }
   }
 
   /* contagem de visualização do perfil (exibida discretamente nos

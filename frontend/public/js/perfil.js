@@ -9,8 +9,10 @@ document.addEventListener('DOMContentLoaded', () => {
   var params = new URLSearchParams(window.location.search);
   var magicToken = params.get('token');
   if (magicToken) {
+    /* Quem valida o token é a tela de login (lê ?token= ou cc_magic_token);
+       mandar para /admin/ perdia o token e não autenticava. */
     localStorage.removeItem('cc_magic_token');
-    window.location.href = '/admin/?token=' + magicToken;
+    window.location.replace('/login?token=' + encodeURIComponent(magicToken));
     return;
   }
 

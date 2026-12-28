@@ -453,7 +453,7 @@ const _authRequired = new Set([
   'criarServico', 'atualizarServico', 'excluirServico',
   'criarProfissional', 'atualizarProfissional', 'desativarProfissional',
   'meuCodigoEmpresa', 'listarDependentes', 'criarDependente', 'excluirDependente',
-  'vincularDependente', 'sairDeDependente', 'desvincularDependente',
+  'vincularDependente', 'sairDeDependente', 'desvincularDependente', 'desvincularMinhaConta',
   'salvarHorariosLoja', 'atualizarLinhaHorario',
   'listarExcecoes', 'criarExcecao', 'excluirExcecao',
   'minhaAssinatura', 'trocarPlano', 'cancelarAssinatura',
