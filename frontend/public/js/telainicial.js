@@ -15,7 +15,7 @@ document.addEventListener('DOMContentLoaded', () => {
   /* área de autenticação no header (shared.js) */
   if (typeof renderNavAuth === 'function') renderNavAuth();
 
-  renderPlanosHome();
+  carregarPlanosHome();
 });
 
 /* ---------------- Planos e preços (sempre visíveis) ----------------
@@ -33,12 +33,24 @@ function destinoAssinatura() {
 
 let _tentativasPlanos = 0;
 
-function renderPlanosHome() {
+/* Carrega os planos públicos por GET assíncrono (não bloqueia a primeira
+   pintura). Se o endpoint não existir, cai no RPC antigo. */
+async function buscarPlanosHome() {
+  try {
+    const resp = await fetch('/api/public/planos', { headers: { 'Accept': 'application/json' } });
+    if (resp.ok) {
+      const j = await resp.json();
+      if (j && j.ok && Array.isArray(j.data)) return j.data;
+    }
+  } catch (e) { /* sem rede/endpoint: tenta RPC */ }
+  try { return API.listarPlanos() || []; } catch (e) { return []; }
+}
+
+async function carregarPlanosHome() {
   const box = document.getElementById('lista-planos-home');
   if (!box) return;
 
-  let planos = [];
-  try { planos = API.listarPlanos() || []; } catch (e) { planos = []; }
+  const planos = await buscarPlanosHome();
 
   if (!planos.length) {
     /* Numa abertura fria o servidor ainda pode estar terminando o boot:
@@ -46,13 +58,22 @@ function renderPlanosHome() {
        planos (assim a home abre na hora e os planos entram sozinhos). */
     if (_tentativasPlanos < 15) {
       _tentativasPlanos++;
-      setTimeout(renderPlanosHome, 700);
+      setTimeout(carregarPlanosHome, 700);
       return;
     }
     box.innerHTML = '<p class="planos-vazio">Em breve você confere aqui os planos do salão. ' +
       'Enquanto isso, entre na sua conta para conhecer o painel.</p>';
     return;
   }
+
+  renderPlanosHome(planos);
+}
+
+let _eventosPlanosLigados = false;
+
+function renderPlanosHome(planos) {
+  const box = document.getElementById('lista-planos-home');
+  if (!box) return;
 
   planos.sort((a, b) => Number(a.price_monthly) - Number(b.price_monthly));
   let periodo = 'mensal';
@@ -105,16 +126,19 @@ function renderPlanosHome() {
     box.innerHTML = planos.map(cartaoHTML).join('');
   }
 
-  document.querySelectorAll('.planos-home .plan-tgl-global .plan-tgl-btn').forEach(btn => {
-    btn.addEventListener('click', () => {
-      const per = btn.dataset.per;
-      document.querySelectorAll('.planos-home .plan-tgl-global .plan-tgl-btn').forEach(b => {
-        b.classList.toggle('active', b.dataset.per === per);
+  if (!_eventosPlanosLigados) {
+    _eventosPlanosLigados = true;
+    document.querySelectorAll('.planos-home .plan-tgl-global .plan-tgl-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const per = btn.dataset.per;
+        document.querySelectorAll('.planos-home .plan-tgl-global .plan-tgl-btn').forEach(b => {
+          b.classList.toggle('active', b.dataset.per === per);
+        });
+        periodo = per;
+        render();
       });
-      periodo = per;
-      render();
     });
-  });
+  }
 
   render();
 }

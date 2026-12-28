@@ -357,15 +357,16 @@ function _rpcCacheComprimir(ent, codificacao) {
   return ent.gzip;
 }
 
-function _responderRpcCache(req, res, ent) {
+function _responderRpcCache(req, res, ent, cacheControl) {
+  const cache = cacheControl || 'no-store';
   const ifNoneMatch = req.headers['if-none-match'];
   if (ifNoneMatch && _etagConfere(ifNoneMatch, ent.etag)) {
-    res.writeHead(304, { 'ETag': ent.etag, 'Cache-Control': 'no-store', 'Vary': 'Accept-Encoding' });
+    res.writeHead(304, { 'ETag': ent.etag, 'Cache-Control': cache, 'Vary': 'Accept-Encoding' });
     return res.end();
   }
   const headers = {
     'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store',
+    'Cache-Control': cache,
     'Vary': 'Accept-Encoding',
     'ETag': ent.etag
   };
@@ -822,6 +823,118 @@ function handleRpc(req, res) {
         (e && e.code) ? { code: e.code } : null));
     }
     });
+  });
+}
+
+/* ---------------- GET /api/public/* ----------------
+   Atalhos GET para as leituras públicas que o catálogo, a página do salão e
+   a home já tentam buscar de forma assíncrona antes de cair no RPC síncrono.
+   Reutilizam os mesmos métodos da allowlist pública e o MESMO cache/ETag do
+   RPC (chave método+args): nenhum dado de sessão/usuário entra aqui. */
+const _PUBLIC_GET = {
+  '/api/public/busca': function (u) {
+    return { metodo: 'buscar', args: [_objetoParamsPublico(u,
+      ['type', 'q', 'city', 'uf', 'min_rating', 'limit', 'page', 'sort'])] };
+  },
+  '/api/public/servicos': function () {
+    return { metodo: 'servicosPublicos', args: [] };
+  },
+  '/api/public/sugestoes': function (u) {
+    return { metodo: 'sugestoes', args: [String(u.searchParams.get('q') || '').slice(0, 120)] };
+  },
+  '/api/public/proximas': function (u) {
+    return { metodo: 'lojasProximas', args: [_objetoParamsPublico(u,
+      ['lat', 'lng', 'raio', 'servico', 'cidade', 'precoMax'])] };
+  },
+  '/api/public/salao': function (u) {
+    return { metodo: 'paginaPublica', args: [String(u.searchParams.get('id') || '').slice(0, 120)] };
+  },
+  '/api/public/planos': function () {
+    return { metodo: 'listarPlanos', args: [] };
+  }
+};
+
+function _objetoParamsPublico(url, chaves) {
+  const o = {};
+  chaves.forEach(function (nome) {
+    const v = url.searchParams.get(nome);
+    if (v !== null && v !== '') o[nome] = String(v).slice(0, 200);
+  });
+  return o;
+}
+
+function _aplicarRateLimitPublico(req, res) {
+  const ip = ipDoRequest(req);
+  const now = Date.now();
+  const rec = _rateMap.get(ip);
+  if (rec && now < rec.reset) {
+    rec.count++;
+    if (rec.count > RATE_MAX) {
+      const retryAfter = Math.ceil((rec.reset - now) / 1000);
+      json(res, 429, { ok: false, error: 'Muitas requisições. Aguarde ' + retryAfter + 's.' },
+        { 'Retry-After': String(retryAfter), 'Cache-Control': 'no-store' });
+      return false;
+    }
+  } else {
+    _rateMap.set(ip, { count: 1, reset: now + RATE_WINDOW_MS });
+  }
+  return true;
+}
+
+function handlePublicGet(req, res, pathname, url) {
+  const cacheNoStore = { 'Cache-Control': 'no-store' };
+  const rota = _PUBLIC_GET[pathname];
+  if (!rota) return json(res, 404, { ok: false, error: 'Não encontrado.' }, cacheNoStore);
+  if (!_aplicarRateLimitPublico(req, res)) return;
+
+  const pedido = rota(url);
+  const metodo = pedido.metodo;
+  const fn = API[metodo];
+  if (!_RPC_CACHE_PUBLICO.has(metodo) || !_RPC_API.has(metodo) ||
+      _authRequired.has(metodo) || typeof fn !== 'function') {
+    return json(res, 404, { ok: false, error: 'Não encontrado.' }, cacheNoStore);
+  }
+  const argList = (pedido.args || []).map(function (a) { return sanitizarParams(a, 0); });
+  const cacheControl = 'public, max-age=30';
+
+  function responderErro(e) {
+    const status = (e && e.status) || 500;
+    if (status >= 500) console.error('[public][ERR]', metodo, e && (e.message || e));
+    return json(res, status, {
+      ok: false, status: status, error: (e && e.error) || 'Erro interno.'
+    }, cacheNoStore);
+  }
+
+  return HttpCtx.rodar({ token: null, http: true }, function () {
+    try {
+      const ttl = _RPC_CACHE_PUBLICO.get(metodo) || 0;
+      let chave = null;
+      let rev = -1;
+      if (ttl > 0) {
+        rev = _rpcCacheAtualizar();
+        chave = metodo + '\0' + JSON.stringify(argList);
+        const ent = _rpcCacheObter(chave, Date.now(), ttl);
+        if (ent) return _responderRpcCache(req, res, ent, cacheControl);
+      }
+      const valor = fn.apply(null, argList);
+      if (valor && typeof valor.then === 'function') {
+        return void valor.then(function (v) {
+          if (chave && rev === _rpcCacheAtualizar()) {
+            const ent = _rpcCacheGuardar(chave, v, rev);
+            if (ent) return _responderRpcCache(req, res, ent, cacheControl);
+          }
+          json(res, 200, { ok: true, data: v === undefined ? null : v }, { 'Cache-Control': cacheControl });
+        }, responderErro);
+      }
+      if (chave && rev === _rpcCacheAtualizar()) {
+        const ent = _rpcCacheGuardar(chave, valor, rev);
+        if (ent) return _responderRpcCache(req, res, ent, cacheControl);
+      }
+      return json(res, 200, { ok: true, data: valor === undefined ? null : valor },
+        { 'Cache-Control': cacheControl });
+    } catch (e) {
+      return responderErro(e);
+    }
   });
 }
 
@@ -1726,6 +1839,9 @@ function processarRequisicao(req, res) {
     return void handleReferralTrack(req, res);
   }
   if (req.method === 'POST' && pathname === '/api/rpc') return handleRpc(req, res);
+  if (req.method === 'GET' && pathname.indexOf('/api/public/') === 0) {
+    return handlePublicGet(req, res, pathname, new URL(req.url, 'http://localhost'));
+  }
   if (req.method === 'POST' && pathname === '/webhooks/mercadopago') {
     return handleWebhookMercadoPago(req, res, new URL(req.url, 'http://localhost'));
   }

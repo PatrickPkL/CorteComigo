@@ -201,13 +201,16 @@
     /* Tudo aqui é assíncrono: um XHR síncrono no load travava a thread
        principal por dezenas de ms (a "barra de carregando" do navegador). */
     async function carregarSaloes() {
+      let ok = false;
       try {
         const r = await chatRpc('buscar', [{ type: 'shops', limit: 100 }]);
         saloes = (r && r.items) || [];
+        ok = true;
       } catch (e) { saloes = []; }
       if (!lojaId && saloes.length) {
         lojaId = saloes[0].id;
       }
+      return ok;
     }
 
     function nomeDoLoja(id) {
@@ -510,12 +513,14 @@
        O widget não pode atrasar a primeira pintura: os dados do salão
        chegam depois do load, quando o navegador estiver livre. */
     async function iniciarChat() {
-      await carregarSaloes();
+      let carregou = await carregarSaloes();
       /* Numa abertura fria o catálogo pode ainda não estar no ar: tenta
-         por alguns segundos antes de esconder o botão do chat. */
-      for (let i = 0; i < 6 && !lojaFixada && !saloes.length; i++) {
+         por alguns segundos antes de esconder o botão do chat. Se a
+         resposta chegou vazia (site ainda sem salões), não há por que
+         repetir a mesma consulta a cada segundo. */
+      for (let i = 0; i < 6 && !lojaFixada && !carregou; i++) {
         await new Promise(r => setTimeout(r, 1000));
-        await carregarSaloes();
+        carregou = await carregarSaloes();
       }
       if (lojaFixada) {
         try { lojaNome = ((await chatRpc('getLoja', [lojaFixada])) || {}).name || ''; } catch (e) { /* noop */ }
