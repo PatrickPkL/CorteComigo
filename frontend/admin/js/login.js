@@ -231,6 +231,68 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
+  /* ---------- Entrar com o Google ---------- */
+  (function () {
+    const btnGoogle = document.getElementById('btn-google-login');
+    if (!btnGoogle) return;
+
+    function clientId() {
+      const meta = document.querySelector('meta[name="google-client-id"]');
+      return (meta && meta.getAttribute('content') || '').trim();
+    }
+
+    function onGoogleCredential(credential) {
+      try {
+        const r = Auth.loginComGoogle(credential);
+        sessionStorage.removeItem('cc_flash');
+        const primeiro = (r.user && r.user.name ? r.user.name.split(' ')[0] : '');
+        showToast('Bem-vindo' + (primeiro ? ', ' + primeiro : '') + '!');
+        setTimeout(() => { window.location.href = destinoPosLogin(r.user); }, 700);
+      } catch (erro) {
+        showToast(msgErro(erro), 'error');
+      }
+    }
+
+    const cid = clientId();
+    if (cid && window.google && window.google.accounts) {
+      window.google.accounts.id.initialize({
+        client_id: cid,
+        callback: onGoogleCredential
+      });
+      window.google.accounts.id.renderButton(btnGoogle, {
+        theme: 'outline',
+        size: 'large',
+        width: '100%'
+      });
+      btnGoogle.style.display = '';
+    } else if (cid) {
+      let tentativas = 0;
+      const tentar = () => {
+        tentativas++;
+        if (window.google && window.google.accounts) {
+          window.google.accounts.id.initialize({
+            client_id: cid,
+            callback: onGoogleCredential
+          });
+          window.google.accounts.id.renderButton(btnGoogle, {
+            theme: 'outline',
+            size: 'large',
+            width: '100%'
+          });
+          btnGoogle.style.display = '';
+        } else if (tentativas < 50) {
+          setTimeout(tentar, 100);
+        } else {
+          btnGoogle.style.display = 'none';
+          console.warn('[google] Identity Services não carregou.');
+        }
+      };
+      tentar();
+    } else {
+      btnGoogle.style.display = 'none';
+    }
+  })();
+
   document.getElementById('form-dono-login')?.addEventListener('submit', (e) => {
     e.preventDefault();
     const ident = document.getElementById('dono-tel').value.trim();

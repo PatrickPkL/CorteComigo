@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="google-client-id" content="814498377373-jm0qe609bo2n51c0osfd7sfl5hd4pa78.apps.googleusercontent.com">
 <base href="/admin/">
 <link rel="icon" type="image/jpeg" href="../public/assets/cortecomigologo.jpg">
 <title>Entrar · Corte Comigo</title>
@@ -62,6 +63,12 @@
             </div>
           </div>
           <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center;">Entrar</button>
+          <hr class="divisor" style="margin:16px 0; border:none; border-top:1px solid var(--line);">
+          <p style="text-align:center; font-size:13px; color:var(--text-muted); margin:0 0 10px 0;">Ou continue com</p>
+          <button type="button" id="btn-google-login" class="btn btn-google" style="width:100%; justify-content:center; gap:8px; background:#fff; border:1px solid var(--line); color:var(--text);">
+            <img src="https://developers.google.com/identity/images/g_logo_web_2020.png" alt="Google" style="width:18px;height:18px;">
+            Entrar com o Google
+          </button>
           <p style="text-align:center; margin-top:12px; font-size:13.5px;">
             Esqueceu a senha? <a href="#" class="recuperar-link" style="color:var(--brass);">Recuperar acesso</a>
           </p>
@@ -334,5 +341,6 @@ fetch('/api/versao', { cache: 'no-store' })
   })
   .catch(() => {});
 </script>
+<script src="https://accounts.google.com/gsi/client" async defer></script>
 </body>
 </html>

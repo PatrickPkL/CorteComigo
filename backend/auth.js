@@ -15,6 +15,9 @@ window.Auth = (function () {
   var MailQueue = require('./mailqueue');
   var IDX = require('./idx');
 
+  var Supabase = null;
+  try { Supabase = require('./supabase'); } catch (e) { Supabase = null; }
+
   /* Contexto HTTP por requisição (AsyncLocalStorage). Mantém o fallback
      para as globais antigas, usadas por scripts/testes fora do servidor. */
   var HttpCtx = null;
@@ -1035,6 +1038,159 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     return loja;
   }
 
+  /* ============================================================
+     LOGIN COM GOOGLE (ID Token)
+     Recebe o ID Token (credential) do Google Identity Services,
+     valida a assinatura JWT com as chaves públicas do Google,
+     busca/cria o usuário pelo e-mail verificado do token e abre sessão.
+     ============================================================ */
+
+  const GOOGLE_CERTS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
+  let _googleCerts = null;
+  let _googleCertsTs = 0;
+
+  async function buscarGoogleCerts() {
+    const agora = Date.now();
+    if (_googleCerts && agora - _googleCertsTs < 24 * 60 * 60 * 1000) return _googleCerts;
+    const https = require('https');
+    const corpo = await new Promise((res, rej) => {
+      https.get(GOOGLE_CERTS_URL, r => {
+        let d = '';
+        r.on('data', c => d += c);
+        r.on('end', () => res(d));
+      }).on('error', rej);
+    });
+    _googleCerts = JSON.parse(corpo).keys;
+    _googleCertsTs = agora;
+    return _googleCerts;
+  }
+
+  function b64urlDecode(str) {
+    let s = String(str).replace(/-/g, '+').replace(/_/g, '/');
+    while (s.length % 4) s += '=';
+    return Buffer.from(s, 'base64');
+  }
+
+  async function validarGoogleIdToken(idToken, clientId) {
+    const partes = String(idToken || '').split('.');
+    if (partes.length !== 3) throw { status: 400, error: 'ID Token do Google inválido.' };
+
+    const header = JSON.parse(b64urlDecode(partes[0]).toString('utf8'));
+    const payload = JSON.parse(b64urlDecode(partes[1]).toString('utf8'));
+    const assinatura = b64urlDecode(partes[2]);
+
+    if (header.alg !== 'RS256') throw { status: 400, error: 'Algoritmo do token não suportado.' };
+    if (payload.iss !== 'https://accounts.google.com' && payload.iss !== 'accounts.google.com') {
+      throw { status: 401, error: 'Emissor do token inválido.' };
+    }
+    if (payload.aud !== clientId) throw { status: 401, error: 'Cliente não autorizado pelo Google.' };
+    if (payload.exp && payload.exp * 1000 < Date.now()) throw { status: 401, error: 'Token do Google expirado.' };
+
+    const certs = await buscarGoogleCerts();
+    const cert = certs.find(k => k.kid === header.kid);
+    if (!cert) throw { status: 401, error: 'Chave pública do Google não encontrada.' };
+
+    const crypto = require('crypto');
+    const chave = crypto.createPublicKey({
+      key: Buffer.from(
+        '-----BEGIN PUBLIC KEY-----\n' +
+        cert.x5c[0].match(/.{1,64}/g).join('\n') +
+        '\n-----END PUBLIC KEY-----', 'utf8'
+      )
+    });
+    const verificado = crypto.verify(
+      null,
+      Buffer.from(partes[0] + '.' + partes[1], 'utf8'),
+      chave,
+      assinatura
+    );
+    if (!verificado) throw { status: 401, error: 'Assinatura do token do Google inválida.' };
+
+    if (!payload.email || !payload.email_verified) {
+      throw { status: 400, error: 'O Google não retornou um e-mail verificado.' };
+    }
+    return {
+      email: String(payload.email).toLowerCase(),
+      name: payload.name || payload.email.split('@')[0],
+      picture: payload.picture || null,
+      sub: payload.sub
+    };
+  }
+
+  function loginComGoogle(idToken) {
+    if (!idToken) throw { status: 400, error: 'ID Token do Google ausente.' };
+    const clientId = String(process.env.GOOGLE_CLIENT_ID || '').trim();
+    if (!clientId) throw { status: 500, error: 'GOOGLE_CLIENT_ID não configurado no servidor.' };
+
+    async function salvarSupabase(usuario) {
+      if (!Supabase) return;
+      try {
+        await Supabase.from('users').upsert({
+          id: usuario.id,
+          email: usuario.email,
+          name: usuario.name,
+          phone: usuario.phone || '',
+          role: usuario.role,
+          verified: usuario.verified || 0,
+          password_hash: usuario.password_hash || null,
+          google_sub: usuario.google_sub || null,
+          foto_url: usuario.foto_url || null,
+          consentimentos: usuario.consentimentos || [],
+          created_at: usuario.created_at || new Date().toISOString(),
+          updated_at: new Date().toISOString()
+        }, { onConflict: 'email' });
+      } catch (e) {
+        console.error('[supabase] falha ao upsert usuário:', e && (e.message || e));
+      }
+    }
+
+    return validarGoogleIdToken(idToken, clientId).then(dados => {
+      const db = DB._d();
+      const ident = dados.email;
+      let usuario = IDX.usuarioPorEmail().get(ident) || null;
+
+      if (!usuario) {
+        usuario = {
+          id: DB.proximoId(),
+          role: 'cliente',
+          name: dados.name,
+          email: dados.email,
+          phone: '',
+          verified: 1,
+          password_hash: null,
+          google_sub: dados.sub,
+          foto_url: dados.picture || null,
+          consentimentos: [{ tipo: 'privacidade', data: new Date().toISOString(), versao: '1.0', origem: 'google' }],
+          created_at: new Date().toISOString(),
+          prefs: { notif_email: 'sim', notif_sms: 'não', lembrete: '30' }
+        };
+        db.users.push(usuario);
+        DB.salvar('users');
+        salvarSupabase(usuario);
+      } else {
+        if (!usuario.google_sub) usuario.google_sub = dados.sub;
+        if (!usuario.foto_url && dados.picture) usuario.foto_url = dados.picture;
+        if (!usuario.name && dados.name) usuario.name = dados.name;
+        usuario.verified = 1;
+        DB.salvar('users');
+        salvarSupabase(usuario);
+      }
+
+      criarSessao(usuario.id);
+      try {
+        var _apiGlobal = (typeof window !== 'undefined') ? (window.API || null) : null;
+        var _auditFn = _apiGlobal ? _apiGlobal._auditLog : null;
+        if (typeof _auditFn === 'function') _auditFn(usuario.id, 'login_google');
+      } catch (e) { /* audit não derruba login */ }
+
+      return {
+        token: localStorage.getItem('token'),
+        user: publicUser(usuario),
+        barbershop: null
+      };
+    });
+  }
+
   /* ---------------- API pública ---------------- */
 
   function logoutTodos(userId) {
@@ -1066,6 +1222,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     hashSenha,
     verificarSenha,
     validarForcaSenha,
-    alterarSenha
+    alterarSenha,
+    loginComGoogle
   };
 })();

@@ -297,6 +297,13 @@
       return gravarSessao(rpc('loginComSenha', [email, senha]));
     },
 
+    /* login com Google (ID Token) */
+    loginComGoogle(idToken) {
+      return gravarSessao(rpc('loginComGoogle', [idToken]));
+    },
+
+
+
     /* solicitar redefinição de senha (link por e-mail). O backend exige
        e-mail + senha atual: mandar só o e-mail reprovava sempre em
        "Informe sua senha atual para prosseguir". */

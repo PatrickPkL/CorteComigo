@@ -509,7 +509,7 @@ const _RPC_BLOQUEADOS = new Set([
 /* Métodos de Auth (backend/auth.js) que NÃO exigem sessão. */
 const _RPC_AUTH_PUBLICOS = new Set([
   'requestCode', 'reenviarCodigo', 'reenviarCodigoIdentidade', 'verifyCode',
-  'recuperarAcesso', 'logout', 'loginComSenha',
+  'recuperarAcesso', 'logout', 'loginComSenha', 'loginComGoogle',
   'solicitarRedefinicaoSenha', 'redefinirSenha', 'redefinirSenhaComCodigo'
 ]);
 /* Métodos cujo payload traz um código de 6 dígitos: passam pelo mesmo
