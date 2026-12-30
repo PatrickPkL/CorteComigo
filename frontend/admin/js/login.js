@@ -19,6 +19,7 @@ document.addEventListener('DOMContentLoaded', () => {
     if (painelDono) painelDono.style.display = papel === 'dono' ? '' : 'none';
     if (painelDepend) painelDepend.style.display = papel === 'dependente' ? '' : 'none';
     voltarAoInicio();
+    googleRenderizar();
   }
 
   roleBtns.forEach(btn => {
@@ -49,11 +50,13 @@ document.addEventListener('DOMContentLoaded', () => {
       tE.classList.add('active'); tC.classList.remove('active');
       fE.style.display = ''; fC.style.display = 'none';
       voltarAoInicio();
+      googleRenderizar();
     });
     tC.addEventListener('click', () => {
       tC.classList.add('active'); tE.classList.remove('active');
       fC.style.display = ''; fE.style.display = 'none';
       voltarAoInicio();
+      googleRenderizar();
       if (senhaInputId && forcaId) atualizarForcaSenha(senhaInputId, forcaId);
     });
   }
@@ -95,6 +98,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const aba = document.getElementById('tab-' + prefixo + '-' + (/cadastro$/.test(f.id) ? 'criar' : 'entrar'));
       f.style.display = (aba && aba.classList.contains('active')) ? '' : 'none';
     });
+    googleRenderizar();
   }
 
   /* ---------- medidor de força da senha ---------- */
@@ -231,11 +235,39 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  /* ---------- Entrar com o Google ---------- */
-  (function () {
-    const btnGoogle = document.getElementById('btn-google-login');
-    if (!btnGoogle) return;
+  /* ---------- Entrar / Criar conta com o Google ---------- */
+  let googleRenderizar = () => {};
 
+  function googleSlotAtivo() {
+    return Array.from(document.querySelectorAll('[data-google-slot]'))
+      .find(slot => slot.offsetParent !== null) || null;
+  }
+
+  function contextoGoogle() {
+    const slot = googleSlotAtivo();
+    const chave = (slot && slot.dataset.googleSlot) || 'cli-entrar';
+    const [papel, modo] = chave.split('-');
+    const role = papel === 'dono' ? 'dono' : papel === 'dep' ? 'dependente' : 'cliente';
+    const ctx = { role, modo };
+    const form = slot && slot.closest('form');
+    if (modo === 'criar' && form) {
+      const cb = form.querySelector('input[name=aceite_privacidade]');
+      ctx.aceite_privacidade = !!(cb && cb.checked);
+      const campos = {
+        'cli-criar': { nome: 'cli-nome', telefone: 'cli-tel-cad' },
+        'dono-criar': { nome: 'cad-nome-resp', telefone: 'cad-tel', salao: 'cad-salao-nome' },
+        'dep-criar': { nome: 'dep-cad-nome', telefone: 'dep-cad-tel' }
+      }[chave] || {};
+      const valor = id => id ? (document.getElementById(id)?.value || '').trim() : '';
+      ctx.name = valor(campos.nome);
+      ctx.phone = valor(campos.telefone);
+      if (campos.salao) ctx.salon_name = valor(campos.salao);
+      if (role === 'dono') Object.assign(ctx, dadosIndicacao());
+    }
+    return ctx;
+  }
+
+  (function () {
     function clientId() {
       const meta = document.querySelector('meta[name="google-client-id"]');
       return (meta && meta.getAttribute('content') || '').trim();
@@ -246,53 +278,70 @@ document.addEventListener('DOMContentLoaded', () => {
         const idToken = typeof resposta === 'string'
           ? resposta
           : String((resposta && (resposta.credential || resposta.id_token || resposta.idToken)) || '');
-        const r = Auth.loginComGoogle(idToken);
+        const r = Auth.loginComGoogle(idToken, contextoGoogle());
         sessionStorage.removeItem('cc_flash');
         const primeiro = (r.user && r.user.name ? r.user.name.split(' ')[0] : '');
         showToast('Bem-vindo' + (primeiro ? ', ' + primeiro : '') + '!');
         setTimeout(() => { window.location.href = destinoPosLogin(r.user); }, 700);
       } catch (erro) {
         showToast(msgErro(erro), 'error');
+        if (erro && erro.code === 'aceite_privacidade') {
+          googleSlotAtivo()?.closest('form')?.querySelector('input[name=aceite_privacidade]')?.focus();
+        } else if (erro && erro.code === 'salon_name') {
+          document.getElementById('cad-salao-nome')?.focus();
+        }
       }
     }
 
     const cid = clientId();
-    if (cid && window.google && window.google.accounts) {
-      window.google.accounts.id.initialize({
+    const slots = Array.from(document.querySelectorAll('[data-google-slot]'));
+    if (!cid || !slots.length) return;
+
+    slots.forEach(slot => {
+      slot.innerHTML = '<hr class="divisor" style="margin:16px 0; border:none; border-top:1px solid var(--line);">' +
+        '<p style="text-align:center; font-size:13px; color:var(--text-muted); margin:0 0 10px 0;">Ou continue com</p>' +
+        '<div class="cc-google-btn"></div>';
+    });
+
+    function inicializar(google) {
+      google.accounts.id.initialize({
         client_id: cid,
-        callback: onGoogleCredential
+        callback: onGoogleCredential,
+        locale: 'pt-BR'
       });
-      window.google.accounts.id.renderButton(btnGoogle, {
-        theme: 'outline',
-        size: 'large',
-        width: '100%'
-      });
-      btnGoogle.style.display = '';
-    } else if (cid) {
+      googleRenderizar = function () {
+        slots.forEach(slot => {
+          if (slot.dataset.rendered || slot.offsetParent === null) return;
+          const btn = slot.querySelector('.cc-google-btn');
+          if (!btn) return;
+          try {
+            google.accounts.id.renderButton(btn, {
+              theme: 'outline',
+              size: 'large',
+              width: '100%',
+              text: slot.dataset.googleSlot.endsWith('-criar') ? 'signup_with' : 'signin_with',
+              locale: 'pt-BR'
+            });
+            slot.dataset.rendered = '1';
+          } catch (e) {
+            console.warn('[google] falha ao renderizar botão:', e);
+          }
+        });
+      };
+      googleRenderizar();
+    }
+
+    if (window.google && window.google.accounts) {
+      inicializar(window.google);
+    } else {
       let tentativas = 0;
       const tentar = () => {
         tentativas++;
-        if (window.google && window.google.accounts) {
-          window.google.accounts.id.initialize({
-            client_id: cid,
-            callback: onGoogleCredential
-          });
-          window.google.accounts.id.renderButton(btnGoogle, {
-            theme: 'outline',
-            size: 'large',
-            width: '100%'
-          });
-          btnGoogle.style.display = '';
-        } else if (tentativas < 50) {
-          setTimeout(tentar, 100);
-        } else {
-          btnGoogle.style.display = 'none';
-          console.warn('[google] Identity Services não carregou.');
-        }
+        if (window.google && window.google.accounts) inicializar(window.google);
+        else if (tentativas < 50) setTimeout(tentar, 100);
+        else console.warn('[google] Identity Services não carregou.');
       };
       tentar();
-    } else {
-      btnGoogle.style.display = 'none';
     }
   })();
 

@@ -1157,13 +1157,26 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     };
   }
 
-  function loginComGoogle(idToken) {
+  function loginComGoogle(idToken, contexto) {
     const token = typeof idToken === 'string'
       ? idToken
       : String((idToken && (idToken.credential || idToken.id_token || idToken.idToken)) || '');
     if (!token) throw { status: 400, error: 'ID Token do Google ausente.' };
     const clientId = String(process.env.GOOGLE_CLIENT_ID || '').trim();
     if (!clientId) throw { status: 500, error: 'GOOGLE_CLIENT_ID não configurado no servidor.' };
+
+    const ctx = contexto && typeof contexto === 'object' ? contexto : {};
+    const modoCriar = ctx.modo === 'criar';
+    const papel = modoCriar && ctx.role === 'dono' ? 'dono'
+      : modoCriar && ctx.role === 'dependente' ? 'dependente'
+      : 'cliente';
+    const salaoNome = String(ctx.salon_name || '').trim();
+    if (modoCriar && !ctx.aceite_privacidade) {
+      throw { status: 400, error: 'Marque "Li e aceito a Política de Privacidade e Termos de Uso" para criar a conta.', code: 'aceite_privacidade' };
+    }
+    if (papel === 'dono' && salaoNome.length < 2) {
+      throw { status: 400, error: 'Informe o nome do salão para criar a conta.', code: 'salon_name' };
+    }
 
     async function salvarSupabase(usuario) {
       if (!Supabase) return;
@@ -1192,13 +1205,14 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       const ident = dados.email;
       let usuario = IDX.usuarioPorEmail().get(ident) || null;
 
+      let barbearia = null;
       if (!usuario) {
         usuario = {
           id: DB.proximoId(),
-          role: 'cliente',
-          name: dados.name,
+          role: papel,
+          name: String(ctx.name || '').trim() || dados.name,
           email: dados.email,
-          phone: '',
+          phone: String(ctx.phone || '').replace(/\D/g, '').slice(0, 11),
           verified: 1,
           password_hash: null,
           google_sub: dados.sub,
@@ -1207,8 +1221,24 @@ function usuarioComSenhaPorIdentidade(db, ident) {
           created_at: new Date().toISOString(),
           prefs: { notif_email: 'sim', notif_sms: 'não', lembrete: '30' }
         };
+        if (papel === 'dependente') usuario.barbershop_id = null;
         db.users.push(usuario);
-        DB.salvar('users');
+        if (papel === 'dono') {
+          barbearia = provisionarSalao(usuario, salaoNome);
+          try {
+            var _refInternal = (typeof window !== 'undefined') ? window.__CC_INTERNAL : null;
+            if (_refInternal && typeof _refInternal.atribuirIndicacao === 'function') {
+              _refInternal.atribuirIndicacao(
+                usuario, barbearia,
+                String(ctx.ref || '').trim().toUpperCase().slice(0, 20),
+                String(ctx.visitor_id || '').trim().slice(0, 128)
+              );
+            }
+          } catch (e) {
+            console.error('[auth] falha ao atribuir indicação:', e && (e.error || e.message));
+          }
+        }
+        DB.salvar();
         salvarSupabase(usuario);
       } else {
         if (!usuario.google_sub) usuario.google_sub = dados.sub;
@@ -1229,7 +1259,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       return {
         token: localStorage.getItem('token'),
         user: publicUser(usuario),
-        barbershop: null
+        barbershop: barbearia
       };
     });
   }

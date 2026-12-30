@@ -298,8 +298,8 @@
     },
 
     /* login com Google (ID Token) */
-    loginComGoogle(idToken) {
-      return gravarSessao(rpc('loginComGoogle', [idToken]));
+    loginComGoogle(idToken, contexto) {
+      return gravarSessao(rpc('loginComGoogle', [idToken, contexto || null]));
     },
 
 
