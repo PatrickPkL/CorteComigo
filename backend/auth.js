@@ -1093,9 +1093,9 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     const crypto = require('crypto');
     const chave = crypto.createPublicKey({
       key: Buffer.from(
-        '-----BEGIN PUBLIC KEY-----\n' +
+        '-----BEGIN CERTIFICATE-----\n' +
         cert.x5c[0].match(/.{1,64}/g).join('\n') +
-        '\n-----END PUBLIC KEY-----', 'utf8'
+        '\n-----END CERTIFICATE-----', 'utf8'
       )
     });
     const verificado = crypto.verify(
@@ -1118,7 +1118,10 @@ function usuarioComSenhaPorIdentidade(db, ident) {
   }
 
   function loginComGoogle(idToken) {
-    if (!idToken) throw { status: 400, error: 'ID Token do Google ausente.' };
+    const token = typeof idToken === 'string'
+      ? idToken
+      : String((idToken && (idToken.credential || idToken.id_token || idToken.idToken)) || '');
+    if (!token) throw { status: 400, error: 'ID Token do Google ausente.' };
     const clientId = String(process.env.GOOGLE_CLIENT_ID || '').trim();
     if (!clientId) throw { status: 500, error: 'GOOGLE_CLIENT_ID não configurado no servidor.' };
 
@@ -1144,7 +1147,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       }
     }
 
-    return validarGoogleIdToken(idToken, clientId).then(dados => {
+    return validarGoogleIdToken(token, clientId).then(dados => {
       const db = DB._d();
       const ident = dados.email;
       let usuario = IDX.usuarioPorEmail().get(ident) || null;

@@ -241,9 +241,12 @@ document.addEventListener('DOMContentLoaded', () => {
       return (meta && meta.getAttribute('content') || '').trim();
     }
 
-    function onGoogleCredential(credential) {
+    function onGoogleCredential(resposta) {
       try {
-        const r = Auth.loginComGoogle(credential);
+        const idToken = typeof resposta === 'string'
+          ? resposta
+          : String((resposta && (resposta.credential || resposta.id_token || resposta.idToken)) || '');
+        const r = Auth.loginComGoogle(idToken);
         sessionStorage.removeItem('cc_flash');
         const primeiro = (r.user && r.user.name ? r.user.name.split(' ')[0] : '');
         showToast('Bem-vindo' + (primeiro ? ', ' + primeiro : '') + '!');
