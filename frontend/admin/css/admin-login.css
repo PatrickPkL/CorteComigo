@@ -140,3 +140,7 @@ body[data-page="login"] .btn-back {
 .password-toggle:hover { color: var(--text); }
 .password-toggle:focus { outline: none; }
 .password-toggle:focus-visible { outline: 2px solid var(--brass); outline-offset: 2px; border-radius: 4px; }
+
+.cc-google-slot { text-align: center; }
+.cc-google-btn { display: flex; justify-content: center; width: 100%; }
+.cc-google-btn > div { display: flex; justify-content: center; }

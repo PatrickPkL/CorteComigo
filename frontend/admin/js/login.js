@@ -318,7 +318,7 @@ document.addEventListener('DOMContentLoaded', () => {
             google.accounts.id.renderButton(btn, {
               theme: 'outline',
               size: 'large',
-              width: '100%',
+              width: Math.max(200, Math.min(400, Math.round(btn.clientWidth || 324))),
               text: slot.dataset.googleSlot.endsWith('-criar') ? 'signup_with' : 'signin_with',
               locale: 'pt-BR'
             });
