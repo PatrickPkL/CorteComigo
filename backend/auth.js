@@ -1049,18 +1049,35 @@ function usuarioComSenhaPorIdentidade(db, ident) {
   let _googleCerts = null;
   let _googleCertsTs = 0;
 
-  async function buscarGoogleCerts() {
+  async function buscarGoogleCerts(forcar) {
     const agora = Date.now();
-    if (_googleCerts && agora - _googleCertsTs < 24 * 60 * 60 * 1000) return _googleCerts;
+    if (!forcar && _googleCerts && agora - _googleCertsTs < 24 * 60 * 60 * 1000) return _googleCerts;
     const https = require('https');
-    const corpo = await new Promise((res, rej) => {
-      https.get(GOOGLE_CERTS_URL, r => {
-        let d = '';
-        r.on('data', c => d += c);
-        r.on('end', () => res(d));
-      }).on('error', rej);
-    });
-    _googleCerts = JSON.parse(corpo).keys;
+    let corpo;
+    try {
+      corpo = await new Promise((res, rej) => {
+        https.get(GOOGLE_CERTS_URL, r => {
+          let d = '';
+          r.on('data', c => d += c);
+          r.on('end', () => {
+            if (r.statusCode !== 200) {
+              rej(new Error('HTTP ' + r.statusCode + ' ao buscar chaves do Google'));
+              return;
+            }
+            res(d);
+          });
+        }).on('error', rej);
+      });
+    } catch (e) {
+      console.error('[auth] falha ao buscar chaves do Google:', e && (e.message || e));
+      throw { status: 503, error: 'Não foi possível obter as chaves do Google agora.' };
+    }
+    let json;
+    try { json = JSON.parse(corpo); } catch (e) { json = null; }
+    if (!json || !Array.isArray(json.keys) || !json.keys.length) {
+      throw { status: 503, error: 'Resposta inválida ao obter as chaves do Google.' };
+    }
+    _googleCerts = json.keys;
     _googleCertsTs = agora;
     return _googleCerts;
   }
@@ -1075,8 +1092,13 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     const partes = String(idToken || '').split('.');
     if (partes.length !== 3) throw { status: 400, error: 'ID Token do Google inválido.' };
 
-    const header = JSON.parse(b64urlDecode(partes[0]).toString('utf8'));
-    const payload = JSON.parse(b64urlDecode(partes[1]).toString('utf8'));
+    let header, payload;
+    try {
+      header = JSON.parse(b64urlDecode(partes[0]).toString('utf8'));
+      payload = JSON.parse(b64urlDecode(partes[1]).toString('utf8'));
+    } catch (e) {
+      throw { status: 400, error: 'ID Token do Google inválido.' };
+    }
     const assinatura = b64urlDecode(partes[2]);
 
     if (header.alg !== 'RS256') throw { status: 400, error: 'Algoritmo do token não suportado.' };
@@ -1086,18 +1108,36 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     if (payload.aud !== clientId) throw { status: 401, error: 'Cliente não autorizado pelo Google.' };
     if (payload.exp && payload.exp * 1000 < Date.now()) throw { status: 401, error: 'Token do Google expirado.' };
 
-    const certs = await buscarGoogleCerts();
-    const cert = certs.find(k => k.kid === header.kid);
+    let certs = await buscarGoogleCerts();
+    let cert = certs.find(k => k && k.kid === header.kid);
+    if (!cert) {
+      certs = await buscarGoogleCerts(true);
+      cert = certs.find(k => k && k.kid === header.kid);
+    }
     if (!cert) throw { status: 401, error: 'Chave pública do Google não encontrada.' };
 
     const crypto = require('crypto');
-    const chave = crypto.createPublicKey({
-      key: Buffer.from(
-        '-----BEGIN CERTIFICATE-----\n' +
-        cert.x5c[0].match(/.{1,64}/g).join('\n') +
-        '\n-----END CERTIFICATE-----', 'utf8'
-      )
-    });
+    let chave;
+    try {
+      if (cert.n && cert.e) {
+        chave = crypto.createPublicKey({
+          key: { kty: cert.kty || 'RSA', n: cert.n, e: cert.e },
+          format: 'jwk'
+        });
+      } else if (Array.isArray(cert.x5c) && cert.x5c[0]) {
+        chave = crypto.createPublicKey({
+          key: Buffer.from(
+            '-----BEGIN CERTIFICATE-----\n' +
+            String(cert.x5c[0]).match(/.{1,64}/g).join('\n') +
+            '\n-----END CERTIFICATE-----', 'utf8'
+          )
+        });
+      } else {
+        throw new Error('JWK sem n/e e sem x5c');
+      }
+    } catch (e) {
+      throw { status: 401, error: 'Chave pública do Google inválida.' };
+    }
     const verificado = crypto.verify(
       null,
       Buffer.from(partes[0] + '.' + partes[1], 'utf8'),
