@@ -256,7 +256,11 @@
     },
 
     logout() {
-      try { rpc('logout', []); } catch (e) { /* sessão já ida */ }
+      try { rpc('logout', []); } catch (e) { /* sessǜo jǭ ida */ }
+      try {
+        var sb = window.__CC_SUPABASE_CLIENT;
+        if (sb && sb.auth && typeof sb.auth.signOut === 'function') sb.auth.signOut();
+      } catch (e) { /* noop */ }
       limpar();
     },
 
@@ -295,6 +299,11 @@
     /* login tradicional e-mail + senha */
     loginComSenha(email, senha) {
       return gravarSessao(rpc('loginComSenha', [email, senha]));
+    },
+
+    /* login via Google (OAuth Supabase -> sessão local do app) */
+    loginComGoogle(dados) {
+      return gravarSessao(rpc('loginComGoogle', [dados || {}]));
     },
 
     /* solicitar redefinição de senha (link por e-mail). O backend exige

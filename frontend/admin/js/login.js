@@ -493,13 +493,75 @@ document.addEventListener('DOMContentLoaded', () => {
     var magicToken = params.get('token') || localStorage.getItem('cc_magic_token');
     if (magicToken) {
       localStorage.removeItem('cc_magic_token');
-      try {
-        var r = API.verificarMagicLink(magicToken);
-        showToast('Login realizado via link mágico!');
-        setTimeout(function() { window.location.href = destinoPosLogin(r.user); }, 500);
-      } catch (e) {
-        showToast(msgErro(e), 'error');
-      }
+      try { var r = API.verificarMagicLink(magicToken); showToast('Login realizado via link mágico!'); setTimeout(function() { window.location.href = destinoPosLogin(r.user); }, 500); } catch (e) { showToast(msgErro(e), 'error'); }
     }
+  })();
+
+  (function initGoogleLogin() {
+    const btn = document.getElementById('btn-google-login');
+    const statusEl = document.getElementById('google-login-status');
+    const PENDING_KEY = 'cc_google_oauth_pending';
+    if (!btn) return;
+    function setStatus(msg, err) { if (!statusEl) return; statusEl.style.display = msg ? 'block' : 'none'; statusEl.style.color = err ? '#d9534f' : 'var(--text-muted)'; statusEl.textContent = msg || ''; }
+    function papelAtivo() { const a = document.querySelector('.role-btn.active'); return (a && a.dataset.role) || 'cliente'; }
+    function lerCampo(id) { const el = document.getElementById(id); return el ? String(el.value || '').trim() : ''; }
+    function lerAceite(formId) { const f = document.getElementById(formId); const cb = f && f.querySelector('input[name=aceite_privacidade]'); return !!(cb && cb.checked); }
+    function coletarDadosGoogle() {
+      const role = papelAtivo();
+      const base = { role: role, ref: (window.CCReferral && CCReferral.getRef && CCReferral.getRef()) || '', visitor_id: (window.CCReferral && CCReferral.getVisitorId && CCReferral.getVisitorId()) || '' };
+      if (role === 'dono') { base.salon_name = lerCampo('cad-salao-nome'); base.name = lerCampo('cad-nome-resp'); base.phone = lerCampo('cad-tel'); base.aceite_privacidade = lerAceite('form-dono-cadastro') || lerAceite('form-dono-login'); }
+      else if (role === 'dependente') { base.name = lerCampo('dep-cad-nome'); base.phone = lerCampo('dep-cad-tel'); base.codigo_unico = lerCampo('dep-codigo'); base.aceite_privacidade = lerAceite('form-dep-cadastro') || lerAceite('form-dep-login'); }
+      else { base.name = lerCampo('cli-nome'); base.phone = lerCampo('cli-tel-cad'); base.aceite_privacidade = lerAceite('form-cli-cadastro') || lerAceite('form-cli-login'); }
+      return base;
+    }
+    async function obterClienteSupabase() {
+      if (window.__CC_SUPABASE_CLIENT) return window.__CC_SUPABASE_CLIENT;
+      if (!window.supabase || !window.supabase.createClient) throw new Error('Biblioteca do Supabase não carregou.');
+      const r = await fetch('/api/public-config', { cache: 'no-store' });
+      const cfg = await r.json().catch(() => ({}));
+      const url = (cfg && cfg.supabaseUrl) || window.CC_SUPABASE_URL || '';
+      const key = (cfg && cfg.supabasePublishableKey) || window.CC_SUPABASE_PUBLISHABLE_KEY || window.CC_SUPABASE_ANON_KEY || '';
+      if (!url || !key) throw new Error('Login com Google não configurado no servidor (SUPABASE_URL/SUPABASE_PUBLISHABLE_KEY).');
+      window.__CC_SUPABASE_CLIENT = window.supabase.createClient(url, key, { auth: { detectSessionInUrl: true, persistSession: true, flowType: 'pkce' } });
+      return window.__CC_SUPABASE_CLIENT;
+    }
+    async function concluirLoginGoogle(accessToken, pending) {
+      const r = Auth.loginComGoogle(Object.assign({}, pending || {}, { access_token: accessToken }));
+      try { const sb = await obterClienteSupabase(); await sb.auth.signOut(); } catch (e) {}
+      sessionStorage.removeItem(PENDING_KEY); sessionStorage.removeItem('cc_flash');
+      if (r && r.link_pendente) { showToast('Conta criada. Informe o Código Único da empresa para vincular.', 'success'); window.location.href = '/agendamentos'; return; }
+      showToast('Bem-vindo' + (r && r.user && r.user.name ? ', ' + r.user.name.split(' ')[0] : '') + '!');
+      setTimeout(() => { window.location.href = destinoPosLogin(r.user); }, 500);
+    }
+    btn.addEventListener('click', async () => {
+      try {
+        const pending = coletarDadosGoogle();
+        if (pending.role === 'dono' && !pending.salon_name) { showToast('Para criar salão com Google, preencha o nome do salão na aba Criar conta e marque o aceite.', 'error'); return; }
+        sessionStorage.setItem(PENDING_KEY, JSON.stringify(pending));
+        setStatus('Abrindo Google...', false);
+        const sb = await obterClienteSupabase();
+        const { error } = await sb.auth.signInWithOAuth({ provider: 'google', options: { redirectTo: window.location.origin + '/login?oauth=google', queryParams: { prompt: 'select_account' } } });
+        if (error) throw error;
+      } catch (e) { sessionStorage.removeItem(PENDING_KEY); console.error('[google-login]', e); setStatus('', true); showToast((e && (e.error || e.message)) || 'Falha ao iniciar login com Google.', 'error'); }
+    });
+    (async function tratarRetorno() {
+      const params = new URLSearchParams(window.location.search);
+      const hash = new URLSearchParams((window.location.hash || '').replace(/^#/, ''));
+      const oauthRetorno = params.get('oauth') === 'google' || hash.get('access_token') || hash.get('error') || params.get('code') || params.get('error_description');
+      if (!oauthRetorno) return;
+      try {
+        setStatus('Finalizando login com Google...', false);
+        const sb = await obterClienteSupabase();
+        if (params.get('code')) { const ex = await sb.auth.exchangeCodeForSession(params.get('code')); if (ex.error) throw ex.error; }
+        const { data, error } = await sb.auth.getSession();
+        if (error) throw error;
+        const session = data && data.session;
+        if (!session || !session.access_token) { const errDesc = hash.get('error_description') || params.get('error_description') || hash.get('error') || params.get('error'); if (errDesc) throw new Error(decodeURIComponent(String(errDesc).replace(/\+/g, ' '))); return; }
+        let pending = null; try { pending = JSON.parse(sessionStorage.getItem(PENDING_KEY) || 'null'); } catch (e) { pending = null; }
+        if (!pending) pending = { role: 'cliente', aceite_privacidade: false };
+        try { window.history.replaceState({}, document.title, window.location.pathname); } catch (e) {}
+        await concluirLoginGoogle(session.access_token, pending);
+      } catch (e) { console.error('[google-callback]', e); sessionStorage.removeItem(PENDING_KEY); try { const sb = window.__CC_SUPABASE_CLIENT; if (sb) await sb.auth.signOut(); } catch (x) {} try { window.history.replaceState({}, document.title, window.location.pathname); } catch (x) {} setStatus('', true); showToast((e && (e.error || e.message)) || 'Falha ao concluir login com Google.', 'error'); }
+    })();
   })();
 });

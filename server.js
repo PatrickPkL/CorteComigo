@@ -140,9 +140,9 @@ function headersPadrao(extra) {
     'X-XSS-Protection': '1; mode=block',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
     'Content-Security-Policy':
-      "default-src 'self'; script-src 'self'; " +
+      "default-src 'self'; script-src 'self' https://cdn.jsdelivr.net; " +
       "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; " +
-      "font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; " +
+      "font-src 'self' data:; connect-src 'self' https://*.supabase.co; frame-ancestors 'none'; " +
       "base-uri 'self'; form-action 'self'; upgrade-insecure-requests"
   };
   return Object.assign(base, extra || {});
@@ -310,7 +310,7 @@ const _RPC_BLOQUEADOS = new Set([
 /* Métodos de Auth (backend/auth.js) que NÃO exigem sessão. */
 const _RPC_AUTH_PUBLICOS = new Set([
   'requestCode', 'reenviarCodigo', 'reenviarCodigoIdentidade', 'verifyCode',
-  'recuperarAcesso', 'logout', 'loginComSenha',
+  'recuperarAcesso', 'logout', 'loginComSenha', 'loginComGoogle',
   'solicitarRedefinicaoSenha', 'redefinirSenha', 'redefinirSenhaComCodigo'
 ]);
 /* Métodos cujo payload traz um código de 6 dígitos: passam pelo mesmo
@@ -1284,6 +1284,14 @@ const server = http.createServer((req, res) => {
      -> data do deploy (mtime de server.js). */
   if (req.method === 'GET' && pathname === '/api/versao') {
     return json(res, 200, VERSAO_BUILD, { 'Cache-Control': 'no-store' });
+  }
+
+  if (req.method === 'GET' && pathname === '/api/public-config') {
+    return json(res, 200, {
+      ok: true,
+      supabaseUrl: process.env.SUPABASE_URL || '',
+      supabasePublishableKey: process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY || ''
+    }, { 'Cache-Control': 'no-store' });
   }
 
   /* magic-link */
