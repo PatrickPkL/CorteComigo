@@ -514,6 +514,12 @@ document.addEventListener('DOMContentLoaded', () => {
       else { base.name = lerCampo('cli-nome'); base.phone = lerCampo('cli-tel-cad'); base.aceite_privacidade = lerAceite('form-cli-cadastro') || lerAceite('form-cli-login'); }
       return base;
     }
+    function abrirAbaCriarConta() {
+      const role = papelAtivo();
+      const prefixo = role === 'dono' ? 'dono' : role === 'dependente' ? 'dep' : 'cli';
+      const tab = document.getElementById('tab-' + prefixo + '-criar');
+      if (tab) tab.click();
+    }
     async function obterClienteSupabase() {
       if (window.__CC_SUPABASE_CLIENT) return window.__CC_SUPABASE_CLIENT;
       if (!window.supabase || !window.supabase.createClient) throw new Error('Biblioteca do Supabase não carregou.');
@@ -521,12 +527,24 @@ document.addEventListener('DOMContentLoaded', () => {
       const cfg = await r.json().catch(() => ({}));
       const url = (cfg && cfg.supabaseUrl) || window.CC_SUPABASE_URL || '';
       const key = (cfg && cfg.supabasePublishableKey) || window.CC_SUPABASE_PUBLISHABLE_KEY || window.CC_SUPABASE_ANON_KEY || '';
-      if (!url || !key) throw new Error('Login com Google não configurado no servidor (SUPABASE_URL/SUPABASE_PUBLISHABLE_KEY).');
-      window.__CC_SUPABASE_CLIENT = window.supabase.createClient(url, key, { auth: { detectSessionInUrl: true, persistSession: true, flowType: 'pkce' } });
+      if (!url || !key) throw new Error('Login com Google não configurado no servidor (SUPABASE_PUBLISHABLE_KEY ausente).');
+      window.__CC_SUPABASE_CLIENT = window.supabase.createClient(url, key, { auth: { detectSessionInUrl: false, persistSession: true, flowType: 'pkce' } });
       return window.__CC_SUPABASE_CLIENT;
     }
     async function concluirLoginGoogle(accessToken, pending) {
-      const r = Auth.loginComGoogle(Object.assign({}, pending || {}, { access_token: accessToken }));
+      let r;
+      try {
+        r = Auth.loginComGoogle(Object.assign({}, pending || {}, { access_token: accessToken }));
+      } catch (e) {
+        const msg = (e && e.error) || (e && e.message) || 'Falha ao concluir login com Google.';
+        const codigo = e && e.code;
+        sessionStorage.removeItem(PENDING_KEY);
+        try { const sb = await obterClienteSupabase(); await sb.auth.signOut(); } catch (x) {}
+        if (codigo === 'aceite_privacidade' || codigo === 'salon_name') abrirAbaCriarConta();
+        setStatus(msg, true);
+        showToast(msg, 'error');
+        return;
+      }
       try { const sb = await obterClienteSupabase(); await sb.auth.signOut(); } catch (e) {}
       sessionStorage.removeItem(PENDING_KEY); sessionStorage.removeItem('cc_flash');
       if (r && r.link_pendente) { showToast('Conta criada. Informe o Código Único da empresa para vincular.', 'success'); window.location.href = '/agendamentos'; return; }
@@ -536,7 +554,7 @@ document.addEventListener('DOMContentLoaded', () => {
     btn.addEventListener('click', async () => {
       try {
         const pending = coletarDadosGoogle();
-        if (pending.role === 'dono' && !pending.salon_name) { showToast('Para criar salão com Google, preencha o nome do salão na aba Criar conta e marque o aceite.', 'error'); return; }
+        if (pending.role === 'dono' && !pending.salon_name) { abrirAbaCriarConta(); showToast('Para criar salão com Google, preencha o nome do salão na aba Criar conta e marque o aceite.', 'error'); return; }
         sessionStorage.setItem(PENDING_KEY, JSON.stringify(pending));
         setStatus('Abrindo Google...', false);
         const sb = await obterClienteSupabase();
@@ -552,15 +570,26 @@ document.addEventListener('DOMContentLoaded', () => {
       try {
         setStatus('Finalizando login com Google...', false);
         const sb = await obterClienteSupabase();
-        if (params.get('code')) { const ex = await sb.auth.exchangeCodeForSession(params.get('code')); if (ex.error) throw ex.error; }
-        const { data, error } = await sb.auth.getSession();
-        if (error) throw error;
-        const session = data && data.session;
-        if (!session || !session.access_token) { const errDesc = hash.get('error_description') || params.get('error_description') || hash.get('error') || params.get('error'); if (errDesc) throw new Error(decodeURIComponent(String(errDesc).replace(/\+/g, ' '))); return; }
+        let accessToken = hash.get('access_token') || '';
+        if (params.get('code')) {
+          const ex = await sb.auth.exchangeCodeForSession(params.get('code'));
+          if (ex.error) throw ex.error;
+          accessToken = (ex.data && ex.data.session && ex.data.session.access_token) || accessToken;
+        }
+        if (!accessToken) {
+          const { data, error } = await sb.auth.getSession();
+          if (error) throw error;
+          accessToken = (data && data.session && data.session.access_token) || '';
+        }
+        if (!accessToken) {
+          const errDesc = hash.get('error_description') || params.get('error_description') || hash.get('error') || params.get('error');
+          if (errDesc) throw new Error(decodeURIComponent(String(errDesc).replace(/\+/g, ' ')));
+          throw new Error('A sessão do Google não retornou um token. Tente novamente.');
+        }
         let pending = null; try { pending = JSON.parse(sessionStorage.getItem(PENDING_KEY) || 'null'); } catch (e) { pending = null; }
         if (!pending) pending = { role: 'cliente', aceite_privacidade: false };
         try { window.history.replaceState({}, document.title, window.location.pathname); } catch (e) {}
-        await concluirLoginGoogle(session.access_token, pending);
+        await concluirLoginGoogle(accessToken, pending);
       } catch (e) { console.error('[google-callback]', e); sessionStorage.removeItem(PENDING_KEY); try { const sb = window.__CC_SUPABASE_CLIENT; if (sb) await sb.auth.signOut(); } catch (x) {} try { window.history.replaceState({}, document.title, window.location.pathname); } catch (x) {} setStatus('', true); showToast((e && (e.error || e.message)) || 'Falha ao concluir login com Google.', 'error'); }
     })();
   })();

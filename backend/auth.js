@@ -1017,14 +1017,21 @@ function usuarioComSenhaPorIdentidade(db, ident) {
 
   async function loginComGoogle(dados) {
     const supa = require('./supabase');
-    if (!supa) throw { status: 503, error: 'Login com Google indispon?vel (configure SUPABASE_URL e SUPABASE_API_KEY no servidor).' };
+    if (!supa) throw { status: 503, error: 'Login com Google indisponível (configure SUPABASE_URL e SUPABASE_API_KEY no servidor).' };
     const accessToken = String((dados && (dados.access_token || dados.accessToken || dados.token)) || '').trim();
-    if (!accessToken) throw { status: 400, error: 'Token do Google ausente. Tente novamente.' };
-    const { data, error } = await supa.auth.getUser(accessToken);
-    if (error || !data || !data.user) throw { status: 401, error: 'Sess?o Google inv?lida ou expirada. Fa?a login novamente.' };
+    if (!accessToken) throw { status: 400, error: 'Token da sessão Google ausente. Tente novamente.' };
+    if (accessToken.split('.').length !== 3) throw { status: 401, error: 'Sessão Google inválida ou expirada. Faça login novamente.' };
+    let data, error;
+    try {
+      ({ data, error } = await supa.auth.getUser(accessToken));
+    } catch (e) {
+      console.error('[auth] falha ao validar sessão Google:', e && (e.status || e.message));
+      throw { status: 503, error: 'Não foi possível validar a sessão Google agora. Tente novamente.' };
+    }
+    if (error || !data || !data.user) throw { status: 401, error: 'Sessão Google inválida ou expirada. Faça login novamente.' };
     const gUser = data.user;
     const email = String((gUser.email || (gUser.user_metadata && gUser.user_metadata.email) || '')).trim().toLowerCase();
-    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw { status: 400, error: 'O Google n?o forneceu um e-mail v?lido.' };
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw { status: 400, error: 'O Google não forneceu um e-mail válido.' };
     const emailConfirmado = !!(gUser.email_confirmed_at || gUser.confirmed_at || (gUser.user_metadata && (gUser.user_metadata.email_verified === true || gUser.user_metadata.email_verified === 'true')));
     if (!emailConfirmado) throw { status: 401, error: 'Confirme o e-mail da conta Google antes de entrar.' };
     const db = DB._d();
@@ -1042,18 +1049,18 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       _auditLog(usuario.id, 'login_google_sucesso');
       return { token: localStorage.getItem('token'), user: publicUser(usuario), barbershop: barbearia || null, link_pendente: usuario.role === 'dependente' ? !usuario.barbershop_id : false };
     }
-    const nome = String(p.name || (gUser.user_metadata && (gUser.user_metadata.full_name || gUser.user_metadata.name)) || email.split('@')[0] || 'Usu?rio').trim().slice(0, 120);
+    const nome = String(p.name || (gUser.user_metadata && (gUser.user_metadata.full_name || gUser.user_metadata.name)) || email.split('@')[0] || 'Usuário').trim().slice(0, 120);
     const aceite = !!(p.aceite_privacidade || p.aceiteTermos || p.aceite);
     const phone = normalizarTelefone(p.phone || (gUser.user_metadata && (gUser.user_metadata.phone || gUser.phone)) || '');
     const agora = DB.hojeISO() + 'T' + DB.minToHHMM(DB.agoraMinutos());
     if (rolePedido === 'dono') {
-      if (!aceite) throw { status: 400, error: 'Para criar conta de sal?o com Google, aceite a Pol?tica de Privacidade e os Termos.' };
+      if (!aceite) throw { status: 400, code: 'aceite_privacidade', error: 'Para criar conta de salão com Google, marque o aceite na aba "Criar conta" e tente novamente.' };
       const salonName = String(p.salon_name || p.name_salao || p.salao || '').trim();
-      if (salonName.length < 2) throw { status: 400, error: 'Informe o nome do sal?o para criar a conta de dono com Google.' };
-      usuario = { id: DB.proximoId(), role: 'dono', name: nome, email, phone, verified: 1, password_hash: null, consentimentos: [{ tipo: 'privacidade', data: new Date().toISOString(), versao: '1.0' }], created_at: agora, prefs: { notif_email: 'sim', notif_sms: 'n?o', lembrete: '30' } };
+      if (salonName.length < 2) throw { status: 400, code: 'salon_name', error: 'Informe o nome do salão na aba "Criar conta" para criar a conta de dono com Google.' };
+      usuario = { id: DB.proximoId(), role: 'dono', name: nome, email, phone, verified: 1, password_hash: null, consentimentos: [{ tipo: 'privacidade', data: new Date().toISOString(), versao: '1.0' }], created_at: agora, prefs: { notif_email: 'sim', notif_sms: 'não', lembrete: '30' } };
       db.users.push(usuario);
       barbearia = provisionarSalao(usuario, salonName);
-      try { var _refInternal = (typeof window !== 'undefined') ? window.__CC_INTERNAL : null; if (_refInternal && typeof _refInternal.atribuirIndicacao === 'function') _refInternal.atribuirIndicacao(usuario, barbearia, p.ref, p.visitor_id); } catch (e) { console.error('[auth] falha ao atribuir indica??o (google):', e && (e.error || e.message)); }
+      try { var _refInternal = (typeof window !== 'undefined') ? window.__CC_INTERNAL : null; if (_refInternal && typeof _refInternal.atribuirIndicacao === 'function') _refInternal.atribuirIndicacao(usuario, barbearia, p.ref, p.visitor_id); } catch (e) { console.error('[auth] falha ao atribuir indicação (google):', e && (e.error || e.message)); }
       if (usuario.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(usuario.email)) {
         let trialDias = 0;
         try { const stTrial = (DB._d().platform_settings || []).find(s => s.chave === 'trial_10dias'); if (!stTrial || !stTrial.valor || stTrial.valor.ativo !== false) trialDias = 10; } catch (e) {}
@@ -1061,8 +1068,8 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       }
       DB.salvar();
     } else if (rolePedido === 'dependente') {
-      if (!aceite) throw { status: 400, error: 'Para criar conta de funcion?rio com Google, aceite a Pol?tica de Privacidade e os Termos.' };
-      usuario = { id: DB.proximoId(), role: 'dependente', name: nome, email, phone, verified: 1, password_hash: null, barbershop_id: null, consentimentos: [{ tipo: 'privacidade', data: new Date().toISOString(), versao: '1.0' }], created_at: agora, prefs: { notif_email: 'sim', notif_sms: 'n?o', lembrete: '30' } };
+      if (!aceite) throw { status: 400, code: 'aceite_privacidade', error: 'Para criar conta de funcionário com Google, marque o aceite na aba "Criar conta" e tente novamente.' };
+      usuario = { id: DB.proximoId(), role: 'dependente', name: nome, email, phone, verified: 1, password_hash: null, barbershop_id: null, consentimentos: [{ tipo: 'privacidade', data: new Date().toISOString(), versao: '1.0' }], created_at: agora, prefs: { notif_email: 'sim', notif_sms: 'não', lembrete: '30' } };
       const codigo = String(p.codigo_unico || p.codigo || '').trim().toUpperCase();
       if (codigo) {
         const loja = (db.barbershops || []).find(b => b.codigo_unico && String(b.codigo_unico).toUpperCase() === codigo);
@@ -1074,8 +1081,8 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       }
       db.users.push(usuario); DB.salvar(); barbearia = usuario.barbershop_id ? salaoDoUsuario(usuario) : null;
     } else {
-      if (!aceite) throw { status: 400, error: 'Para criar conta com Google, aceite a Pol?tica de Privacidade e os Termos.' };
-      usuario = { id: DB.proximoId(), role: 'cliente', name: nome, email, phone, verified: 1, password_hash: null, consentimentos: [{ tipo: 'privacidade', data: new Date().toISOString(), versao: '1.0' }], created_at: agora, prefs: { notif_email: 'sim', notif_sms: 'n?o', lembrete: '30' } };
+      if (!aceite) throw { status: 400, code: 'aceite_privacidade', error: 'Para criar conta com Google, marque o aceite na aba "Criar conta" e tente novamente.' };
+      usuario = { id: DB.proximoId(), role: 'cliente', name: nome, email, phone, verified: 1, password_hash: null, consentimentos: [{ tipo: 'privacidade', data: new Date().toISOString(), versao: '1.0' }], created_at: agora, prefs: { notif_email: 'sim', notif_sms: 'não', lembrete: '30' } };
       db.users.push(usuario); DB.salvar();
     }
     criarSessao(usuario.id);

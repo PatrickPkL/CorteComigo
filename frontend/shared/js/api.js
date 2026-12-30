@@ -256,7 +256,7 @@
     },
 
     logout() {
-      try { rpc('logout', []); } catch (e) { /* sessǜo jǭ ida */ }
+      try { rpc('logout', []); } catch (e) { /* sessão já ida */ }
       try {
         var sb = window.__CC_SUPABASE_CLIENT;
         if (sb && sb.auth && typeof sb.auth.signOut === 'function') sb.auth.signOut();

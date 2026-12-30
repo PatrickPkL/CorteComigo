@@ -1287,10 +1287,13 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'GET' && pathname === '/api/public-config') {
+    const supabaseUrl = process.env.SUPABASE_URL || '';
+    const supabasePublishableKey = process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY || '';
     return json(res, 200, {
       ok: true,
-      supabaseUrl: process.env.SUPABASE_URL || '',
-      supabasePublishableKey: process.env.SUPABASE_PUBLISHABLE_KEY || process.env.SUPABASE_ANON_KEY || ''
+      supabaseUrl,
+      supabasePublishableKey,
+      googleLoginReady: !!(supabaseUrl && supabasePublishableKey)
     }, { 'Cache-Control': 'no-store' });
   }
 
