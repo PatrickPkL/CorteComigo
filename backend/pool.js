@@ -23,6 +23,29 @@ const knex = require('knex');
    ============================================================ */
 const _url = process.env.DATABASE_URL;
 const _temSsl = _url && /(ssl=true|sslmode)/i.test(_url);
+/* [SEGURANÇA] Validação estrita da cadeia TLS do Postgres:
+   - PGSSL_STRICT=1 liga rejectUnauthorized;
+   - PGSSLROOTCERT (ou PGSSL_CA) aponta um PEM de CA confiável e, ao ser
+     lido com sucesso, também liga a validação estrita;
+   - sslmode=verify-ca|verify-full na URL implica validação estrita.
+   Sem isso o comportamento antigo é mantido (TLS sem validar a cadeia),
+   para não derrubar hosts gerenciados com certificado self-signed. */
+function _configSslPg() {
+  const ssl = { rejectUnauthorized: process.env.PGSSL_STRICT === '1' || /sslmode=(verify-ca|verify-full)/i.test(String(_url || '')) };
+  const caPath = String(process.env.PGSSLROOTCERT || process.env.PGSSL_CA || '').trim();
+  if (caPath) {
+    let ca;
+    try { ca = require('fs').readFileSync(caPath, 'utf8'); }
+    catch (e) { throw new Error('PGSSLROOTCERT/PGSSL_CA não pôde ser lido (' + caPath + '): ' + (e && e.message || e)); }
+    if (!/-----BEGIN CERTIFICATE-----/.test(ca)) {
+      throw new Error('PGSSLROOTCERT/PGSSL_CA não contém um certificado PEM válido.');
+    }
+    ssl.ca = ca;
+    ssl.rejectUnauthorized = true;
+  }
+  return ssl;
+}
+
 let _conn = _url;
 if (_temSsl) {
   const _p = new URL(_url);
@@ -32,7 +55,7 @@ if (_temSsl) {
     database: (_p.pathname || '').replace(/^\//, ''),
     user: decodeURIComponent(_p.username || ''),
     password: decodeURIComponent(_p.password || ''),
-    ssl: { rejectUnauthorized: process.env.PGSSL_STRICT === '1' }
+    ssl: _configSslPg()
   };
 }
 

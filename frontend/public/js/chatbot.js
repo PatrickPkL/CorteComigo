@@ -220,6 +220,7 @@
 
     const local = dadosLocais();
     let threadId = null;
+    let threadToken = null;
     const vistos = new Set();   // ids já renderizados (evita duplicidade com o polling)
     let envioEmCurso = false;
 
@@ -308,11 +309,13 @@
 
     function trocarDeSalao() {
       threadId = null;
+      threadToken = null;
       vistos.clear();
       msgsEl.innerHTML = '';
       statusEl.textContent = '';
       ocultarSugestoes();
       local.threadId = null;
+      local.threadToken = null;
       local.lojaId = lojaId;
       gravarLocais(local);
       boasVindas();
@@ -408,14 +411,16 @@
 
     function carregarHistoricoInicial() {
       if (threadId) {
-        chatRpc('chatBuscar', [threadId]).then(r => {
+        chatRpc('chatBuscar', [threadId, threadToken]).then(r => {
           if (r && r.msgs && r.msgs.length) {
             aplicarMsgs(r.msgs);
             atualizarStatus(r);
           } else {
-            /* thread inexistente (ex.: banco de chats reiniciado) → começa novo */
+            /* thread inexistente/expirada (ex.: banco de chats reiniciado) → começa novo */
             threadId = null;
+            threadToken = null;
             local.threadId = null;
+            local.threadToken = null;
             gravarLocais(local);
             boasVindas();
           }
@@ -473,8 +478,17 @@
           mensagem: texto,
           pagina: window.location.pathname + window.location.search
         };
+        if (threadToken) dados.threadToken = threadToken;
         if (localPe) dados.localizacao = localPe;
         const r = await chatRpc('chatEnviar', [dados]);
+        /* token HMAC emitido/renovado pelo servidor para esta conversa */
+        if (r && r.threadToken) {
+          threadToken = r.threadToken;
+          local.threadToken = threadToken;
+          local.threadId = threadId;
+          local.lojaId = lojaId;
+          gravarLocais(local);
+        }
         /* mostra o que o servidor registrou (eco do cliente + resposta) */
         aplicarMsgs(r.msgs || []);
         atualizarStatus(r);
@@ -499,7 +513,7 @@
       if (!threadId) return;
       timer = setInterval(() => {
         if (panel.hidden) return;
-        chatRpc('chatBuscar', [threadId]).then(r => {
+        chatRpc('chatBuscar', [threadId, threadToken]).then(r => {
           if (r && r.msgs) aplicarMsgs(r.msgs);
           if (r) atualizarStatus(r);
         }).catch(() => { /* offline: tenta de novo no próximo ciclo */ });
@@ -531,7 +545,10 @@
         btn.style.display = 'none';
         return;
       }
-      if (local.lojaId === lojaId && local.threadId) threadId = local.threadId;
+      if (local.lojaId === lojaId && local.threadId) {
+        threadId = local.threadId;
+        threadToken = local.threadToken || null;
+      }
       montarSeletor();
       btn.style.display = '';
     }

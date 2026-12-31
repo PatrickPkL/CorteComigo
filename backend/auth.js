@@ -14,6 +14,14 @@ window.Auth = (function () {
   var Mailer = require('./mailer');
   var MailQueue = require('./mailqueue');
   var IDX = require('./idx');
+  var TokenCrypto = require('./crypt');
+
+  /* Tokens sensiveis (sessao/OTP/reset/magic link) ficam gravados como
+     HMAC-SHA256 com escopo; legado em texto puro continua valendo. */
+  function _hashToken(valor, escopo) { return TokenCrypto.hashToken(valor, escopo); }
+  function _tokenConfere(armazenado, valor, escopo) {
+    return TokenCrypto.tokenConfere(armazenado, valor, escopo);
+  }
 
   var Supabase = null;
   try { Supabase = require('./supabase'); } catch (e) { Supabase = null; }
@@ -27,12 +35,11 @@ window.Auth = (function () {
   function _sufixoAleatorio3() {
     return String(_cryptoSeguro.randomInt(100, 1000));
   }
-  /* Comparação em tempo constante para códigos/OTP (evita side-channel de tempo). */
-  function _codigosIguais(a, b) {
-    var x = Buffer.from(String(a === null || a === undefined ? '' : a), 'utf8');
-    var y = Buffer.from(String(b === null || b === undefined ? '' : b), 'utf8');
-    if (x.length !== y.length) return false;
-    return _cryptoSeguro.timingSafeEqual(x, y);
+  /* OTP novo fica gravado como HMAC (h1:...); legado em texto puro ainda confere.
+     Comparação em tempo constante fica em TokenCrypto.tokenConfere. */
+  function _codigoOtpConfere(armazenado, informado) {
+    if (!armazenado || !informado) return false;
+    return TokenCrypto.tokenConfere(String(armazenado), String(informado), 'otp');
   }
   /* Mascara e-mail/telefone em logs (evita PII em log de produção). */
   function _mascararIdent(s) {
@@ -193,6 +200,15 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     return calculado.length === esperado.length && _crypto.timingSafeEqual(calculado, esperado);
   }
 
+  /* [SEGURANÇA] Queima o mesmo custo de scrypt quando a conta não existe
+     (ou não tem senha), para o tempo de resposta não revelar cadastro. */
+  let _dummySenhaHash = null;
+  function _queimarVerificacaoSenha(senha) {
+    if (!_dummySenhaHash) _dummySenhaHash = hashSenha('cc-dummy-' + _crypto.randomBytes(16).toString('hex'));
+    try { verificarSenha(String(senha == null ? '' : senha), _dummySenhaHash); } catch (e) { /* custo apenas */ }
+  }
+  function verificarSenhaDummy(senha) { _queimarVerificacaoSenha(senha); return false; }
+
   /* ---------------- rate limiting login ---------------- */
   // 5 tentativas falhas -> bloqueio de 2 minutos
   var _loginFalhas = new Map();
@@ -240,11 +256,12 @@ function usuarioComSenhaPorIdentidade(db, ident) {
   }
 
   /* ---------------- validação de força da senha ---------------- */
-  // Requisitos: 8-12 caracteres, 1 maiúscula, 1 minúscula, 1 número, 1 especial
+  // Requisitos: 8-72 bytes, 1 maiúscula, 1 minúscula, 1 número, 1 especial
+  // (limite de 72 bytes = teto do bcrypt/evita senhas gigantes; antes era 12)
   function validarForcaSenha(senha) {
     const s = String(senha || '');
     if (s.length < 8) throw { status: 400, error: 'A senha deve ter pelo menos 8 caracteres.' };
-    if (s.length > 12) throw { status: 400, error: 'A senha deve ter no máximo 12 caracteres.' };
+    if (Buffer.byteLength(s, 'utf8') > 72) throw { status: 400, error: 'A senha deve ter no máximo 72 caracteres.' };
     if (!/[A-Z]/.test(s)) throw { status: 400, error: 'A senha deve conter pelo menos uma letra maiúscula.' };
     if (!/[a-z]/.test(s)) throw { status: 400, error: 'A senha deve conter pelo menos uma letra minúscula.' };
     if (!/[0-9]/.test(s)) throw { status: 400, error: 'A senha deve conter pelo menos um número.' };
@@ -262,11 +279,16 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       : localStorage.getItem('token');
     if (!token) return null;
     const db = DB._d();
-    const s = IDX.sessaoPorToken().get(token);
+    /* novo formato: hash deterministico h1; legado: texto puro.
+       Se o valor apresentado já é um h1:... (hash vazado), NÃO tenta
+       usá-lo direto como token: só o token bruto original autentica. */
+    const idxTokens = IDX.sessaoPorToken();
+    let s = idxTokens.get(_hashToken(token, 'session'));
+    if (!s && String(token).indexOf('h1:') !== 0) s = idxTokens.get(token);
     if (!s) { limparSessao(); return null; }
     if (s.expires_at <= new Date().toISOString()) {
       // RF-006: purga na verificação
-      db.sessions = db.sessions.filter(x => x.token !== token);
+      db.sessions = db.sessions.filter(x => !_tokenConfere(x.token, token, 'session'));
       DB.salvar('sessions');
       limparSessao();
       return null;
@@ -302,15 +324,19 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       db.sessions = db.sessions.filter(s => s.id !== maisAntiga.id);
     }
     const expira = new Date(Date.now() + TOKEN_TTL_DIAS * 24 * 3600 * 1000).toISOString();
-    const sessao = { id: DB.proximoId(), user_id: userId, token: gerarToken(), expires_at: expira };
-    db.sessions.push(sessao);
+    const tokenBruto = gerarToken();
+    /* [SEGURANÇA] O banco guarda só o HMAC do token; o valor bruto vai
+       para o cliente (localStorage/retorno da API) e nunca é persistido. */
+    const sessaoDb = { id: DB.proximoId(), user_id: userId, token: _hashToken(tokenBruto, 'session'), expires_at: expira };
+    db.sessions.push(sessaoDb);
     DB.salvar('sessions');
-    localStorage.setItem('token', sessao.token);
+    localStorage.setItem('token', tokenBruto);
     const u = IDX.usuarioPorId().get(userId);
     const shop = salaoDoUsuario(u);
     localStorage.setItem('user', JSON.stringify(publicUser(u)));
     localStorage.setItem('barbershop', shop ? JSON.stringify(shop) : '');
-    return sessao;
+    /* retorno mantém o contrato anterior (token bruto para o cliente) */
+    return { id: sessaoDb.id, user_id: userId, token: tokenBruto, expires_at: expira };
   }
 
   function limparSessao() {
@@ -325,8 +351,8 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     const token = tokenAtual || (ctxHttp
       ? (ctxHttp.token || null)
       : localStorage.getItem('token'));
-    // RF-008: invalida somente o token atual
-    db.sessions = db.sessions.filter(s => s.token !== token);
+    // RF-008: invalida somente o token atual (hash novo ou legado em texto puro)
+    db.sessions = db.sessions.filter(s => !_tokenConfere(s.token, token, 'session'));
     DB.salvar('sessions');
     limparSessao();
   }
@@ -451,7 +477,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       phone: porEmail
         ? String((dados && dados.phone) || '').replace(/\D/g, '')
         : ident,
-      code,
+      code: _hashToken(code, 'otp'),
       expires_at: agoraMs() + CODIGO_TTL_MS,
       attempts: 0,
       used: 0,
@@ -506,7 +532,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       }
       db.magic_tokens.push({
         id: DB.proximoId(),
-        token: token,
+        token: _hashToken(token, 'magic'),
         user_id: donoToken,
         email: emailDestino,
         expires_at: expira.toISOString(),
@@ -584,7 +610,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       id: DB.proximoId(),
       ident,
       phone: String(usuario.phone || '').replace(/\D/g, ''),
-      code,
+      code: _hashToken(code, 'otp'),
       expires_at: agora + CODIGO_TTL_MS,
       attempts: 0,
       used: 0,
@@ -631,7 +657,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       throw { status: 400, error: 'Código expirado. Solicite um novo código.' };
     }
     if (code.length !== 6) throw { status: 400, error: 'Informe o código de 6 dígitos.' };
-    if (!_codigosIguais(reg.code, code)) {
+    if (!_codigoOtpConfere(reg.code, code)) {
       reg.attempts += 1;
       DB.salvar('sms_codes');
       registrarFalhaLogin(ident);
@@ -762,10 +788,15 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       if (comSenha) usuario = comSenha;
     }
     if (!usuario) {
+      _queimarVerificacaoSenha(senha);
+      registrarFalhaLogin(ident);
       throw { status: 401, error: 'E-mail/telefone ou senha incorretos.' };
     }
     if (!usuario.password_hash) {
-      throw { status: 400, error: 'Esta conta não tem senha cadastrada. Entre com código de verificação ou defina uma senha.' };
+      /* anti-enumeração: mesma resposta e mesmo custo de conta inexistente/senha errada */
+      _queimarVerificacaoSenha(senha);
+      registrarFalhaLogin(ident);
+      throw { status: 401, error: 'E-mail/telefone ou senha incorretos.' };
     }
     if (!verificarSenha(senha, usuario.password_hash)) {
       registrarFalhaLogin(ident);
@@ -851,6 +882,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     const usuario = usuarioPorIdentidade(db, ident);
     /* anti-enumeração: mesma resposta para inexistente/sem senha/senha errada */
     if (!usuario || !usuario.password_hash) {
+      _queimarVerificacaoSenha(senhaAtual);
       registrarFalhaLogin(ident);
       throw { status: 401, error: 'E-mail ou senha incorretos.' };
     }
@@ -866,7 +898,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     const expira = new Date(agora + 60 * 60 * 1000); // 1 hora
     db.reset_tokens.push({
       id: DB.proximoId(),
-      token: token,
+      token: _hashToken(token, 'reset'),
       user_id: usuario.id,
       email: ident,
       expires_at: expira.toISOString(),
@@ -883,7 +915,8 @@ function usuarioComSenhaPorIdentidade(db, ident) {
 
     if (!enviado) {
       /* não deixa token válido para um e-mail que não foi entregue */
-      db.reset_tokens = (db.reset_tokens || []).filter(t => t.token !== token);
+      const tokenHash = _hashToken(token, 'reset');
+      db.reset_tokens = (db.reset_tokens || []).filter(t => t.token !== tokenHash);
       DB.salvar('reset_tokens');
       return { ok: true, enviado: false, aviso: 'Não foi possível enviar o e-mail (SMTP não configurado).' };
     }
@@ -904,7 +937,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     validarForcaSenha(novaSenha);
 
     const db = DB._d();
-    const rt = (db.reset_tokens || []).find(t => t.token === token && !t.used);
+    const rt = (db.reset_tokens || []).find(t => !t.used && _tokenConfere(t.token, token, 'reset'));
     if (!rt) throw { status: 400, error: 'Token inválido ou já utilizado.' };
     if (new Date(rt.expires_at) < new Date()) {
       throw { status: 400, error: 'Token expirado. Solicite uma nova redefinição.' };
@@ -968,7 +1001,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       throw { status: 400, error: 'Código expirado. Solicite um novo código.' };
     }
     if (code.length !== 6) throw { status: 400, error: 'Informe o código de 6 dígitos.' };
-    if (!_codigosIguais(reg.code, code)) {
+    if (!_codigoOtpConfere(reg.code, code)) {
       reg.attempts += 1;
       DB.salvar('sms_codes');
       registrarFalhaLogin(ident);
@@ -1396,6 +1429,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     gerarCodigoUnico,
     hashSenha,
     verificarSenha,
+    verificarSenhaDummy,
     validarForcaSenha,
     alterarSenha,
     loginComGoogle

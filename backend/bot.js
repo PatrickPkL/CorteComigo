@@ -809,7 +809,8 @@ function montarAvuseRedirecionamento(loja, nomeRemetente) {
 function _lojaPorId(lojaId) {
   const d = _db();
   if (!d || !d.barbershops || !d.barbershops.length) return null;
-  return d.barbershops.find(b => b.id === lojaId) || null;
+  const alvo = String(lojaId == null ? '' : lojaId);
+  return d.barbershops.find(b => b && String(b.id) === alvo) || null;
 }
 
 const CLOSE_CHAT = [
@@ -1244,6 +1245,49 @@ function _aguardar(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
 }
 
+/* [SEGURANÇA] Token assinado (HMAC-SHA256) vinculado a threadId + lojaId,
+   com validade de 30 dias. Sem ele, conhecer o UUID da conversa não basta
+   para ler o histórico (chatBuscar) nem injetar mensagens (chatEnviar).
+   Segredo: CC_CHAT_SECRET; fallback derivado de DB_ENCRYPT_KEY por HMAC
+   com rótulo próprio (ou aleatório por processo em demo sem chave). */
+const CHAT_TOKEN_TTL_MS = 30 * 24 * 3600 * 1000;
+let _chatSegredoFallback = null;
+function _segredoChatThread() {
+  const env = String(process.env.CC_CHAT_SECRET || '').trim();
+  if (env) return crypto.createHash('sha256').update('cortecomigo:chat-thread:v1:' + env).digest();
+  const dbKey = String(process.env.DB_ENCRYPT_KEY || '').trim();
+  if (dbKey) return crypto.createHmac('sha256', dbKey).update('cortecomigo:chat-thread:v1').digest();
+  if (!_chatSegredoFallback) _chatSegredoFallback = crypto.randomBytes(32);
+  return _chatSegredoFallback;
+}
+function _b64urlChat(buf) {
+  return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+function _emitirTokenChat(threadId, lojaId) {
+  const payload = _b64urlChat(Buffer.from(JSON.stringify({
+    t: String(threadId), l: String(lojaId), e: Date.now() + CHAT_TOKEN_TTL_MS
+  }), 'utf8'));
+  const sig = _b64urlChat(crypto.createHmac('sha256', _segredoChatThread()).update('t1.' + payload).digest());
+  return 't1.' + payload + '.' + sig;
+}
+function _validarTokenChat(token, threadId, lojaId) {
+  if (typeof token !== 'string' || !token || token.length > 1024) return false;
+  const p = token.split('.');
+  if (p.length !== 3 || p[0] !== 't1') return false;
+  const esperado = Buffer.from(_b64urlChat(crypto.createHmac('sha256', _segredoChatThread()).update(p[0] + '.' + p[1]).digest()), 'utf8');
+  const recebido = Buffer.from(p[2], 'utf8');
+  if (esperado.length !== recebido.length || !crypto.timingSafeEqual(esperado, recebido)) return false;
+  let dados;
+  try {
+    dados = JSON.parse(Buffer.from(p[1].replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
+  } catch (e) { return false; }
+  if (!dados || typeof dados !== 'object') return false;
+  if (dados.t !== String(threadId)) return false;
+  if (lojaId !== undefined && dados.l !== String(lojaId)) return false;
+  if (typeof dados.e !== 'number' || !Number.isFinite(dados.e) || dados.e <= Date.now()) return false;
+  return true;
+}
+
 async function chatEnviar(dados) {
   await _garantirPronto();
   const threadId = String((dados && dados.threadId) || '').trim();
@@ -1265,6 +1309,12 @@ async function chatEnviar(dados) {
   }
 
   let thread = _chats.threads[threadId];
+  const tokenChat = String((dados && dados.threadToken) || '').trim();
+  /* [SEGURANÇA] Conversa existente só aceita mensagens de quem possui o
+     token HMAC emitido na criação (impede sequestro por UUID adivinhado). */
+  if (thread && !_validarTokenChat(tokenChat, threadId, lojaId)) {
+    throw { status: 403, error: 'Sessão do chat expirada. Recarregue a página para continuar.' };
+  }
   /* [SEGURANÇA] Um threadId existente não pode ser sequestrado/apagado
      informando outro lojaId: rejeita em vez de sobrescrever a conversa. */
   if (thread && thread.lojaId !== lojaId) {
@@ -1361,18 +1411,25 @@ async function chatEnviar(dados) {
     await salvarChats();
     return {
       threadId, estado: thread.estado, acionadoHumano: true,
-      prazo: prazoHoras, criticidade: thread.criticidade, sugestoes: [], msgs: thread.msgs
+      prazo: prazoHoras, criticidade: thread.criticidade, sugestoes: [], msgs: thread.msgs,
+      threadToken: _emitirTokenChat(threadId, lojaId)
     };
   }
   await salvarChats();
-  return { threadId, estado: thread.estado, acionadoHumano: false, sugestoes, msgs: thread.msgs };
+  return { threadId, estado: thread.estado, acionadoHumano: false, sugestoes, msgs: thread.msgs,
+    threadToken: _emitirTokenChat(threadId, lojaId) };
 }
 
-async function chatBuscar(threadId) {
+async function chatBuscar(threadId, threadToken) {
   await _garantirPronto();
   const id = String(threadId || '').trim();
   const t = _chats.threads[id];
   if (!t) return { threadId: id, estado: 'novo', msgs: [] };
+  /* [SEGURANÇA] Sem token válido a resposta é idêntica à de conversa
+     inexistente (não confirma existência nem vaza histórico/contato). */
+  if (!_validarTokenChat(String(threadToken || '').trim(), id, t.lojaId)) {
+    return { threadId: id, estado: 'novo', msgs: [] };
+  }
   return {
     threadId: t.id, estado: t.estado, contato: t.contato,
     prazo: t.prazo || null, criticidade: t.criticidade || null,

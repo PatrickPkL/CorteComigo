@@ -279,7 +279,7 @@
       const s = String(senha || '');
       const erros = [];
       if (s.length < 8) erros.push('Mínimo 8 caracteres');
-      if (s.length > 12) erros.push('Máximo 12 caracteres');
+      if (s.length > 72) erros.push('Máximo 72 caracteres');
       if (!/[A-Z]/.test(s)) erros.push('Pelo menos 1 maiúscula');
       if (!/[a-z]/.test(s)) erros.push('Pelo menos 1 minúscula');
       if (!/[0-9]/.test(s)) erros.push('Pelo menos 1 número');

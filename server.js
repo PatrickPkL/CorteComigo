@@ -191,7 +191,15 @@ function headersPadrao(extra) {
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
     'X-XSS-Protection': '1; mode=block',
-    'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+    'X-DNS-Prefetch-Control': 'off',
+    'X-Download-Options': 'noopen',
+    'X-Permitted-Cross-Domain-Policies': 'none',
+    'Origin-Agent-Cluster': '?1',
+    /* same-origin-allow-popups mantém o popup do login Google (GSI)
+       funcionando; scripts/iframes de outros sites não falam com a aba. */
+    'Cross-Origin-Opener-Policy': 'same-origin-allow-popups',
+    'Cross-Origin-Resource-Policy': 'same-origin',
+    'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), payment=(), usb=(), interest-cohort=()',
     'Strict-Transport-Security': 'max-age=31536000',
     /* Meta Pixel (cookie-consent.js) só carrega depois do consentimento de
        marketing; os domínios dele ficam explicitamente allowlisted para não
@@ -203,6 +211,7 @@ function headersPadrao(extra) {
       "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; img-src 'self' data: blob: https:; " +
       "font-src 'self' data:; connect-src 'self' https://connect.facebook.net https://www.facebook.com https://accounts.google.com/gsi/; " +
       "frame-src 'self' https://accounts.google.com/gsi/; " +
+      "object-src 'none'; script-src-attr 'none'; " +
       "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests"
   };
   return Object.assign(base, extra || {});

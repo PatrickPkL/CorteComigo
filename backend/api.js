@@ -11,6 +11,7 @@ window.API = (function () {
 
   var Mailer = require('./mailer');
   var MailQueue = require('./mailqueue');
+  var TokenCrypto = require('./crypt');
   var HttpCtx = null;
   try { HttpCtx = require('./httpctx'); } catch (e) { HttpCtx = null; }
   /* ================= helpers ================= */
@@ -735,7 +736,8 @@ function lojaPublica(l, ctx) {
     var all = _db().magic_tokens || [];
     var registro = null;
     for (var i = 0; i < all.length; i++) {
-      if (all[i].token === tk && !all[i].used) { registro = all[i]; break; }
+      /* tokens novos ficam como HMAC (h1:...); legado em texto puro ainda passa */
+      if (!all[i].used && TokenCrypto.tokenConfere(all[i].token, tk, 'magic')) { registro = all[i]; break; }
     }
     if (!registro) err(404, 'Link inválido ou já utilizado.');
     if (new Date(registro.expires_at) < new Date()) err(410, 'Link expirado. Solicite um novo.');
@@ -861,7 +863,7 @@ function lojaPublica(l, ctx) {
       return s.email !== email;
     });
     _db().superadmin_sessions.push({
-      id: DB.proximoId(), token: token, email: email,
+      id: DB.proximoId(), token: TokenCrypto.hashToken(token, 'superadmin'), email: email,
       created_at: agoraISO(),
       expires_at: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
     });
@@ -875,7 +877,7 @@ function lojaPublica(l, ctx) {
     var sessoes = _db().superadmin_sessions || [];
     var sessao = null;
     for (var i = 0; i < sessoes.length; i++) {
-      if (sessoes[i].token === tk) { sessao = sessoes[i]; break; }
+      if (TokenCrypto.tokenConfere(sessoes[i].token, tk, 'superadmin')) { sessao = sessoes[i]; break; }
     }
     if (!sessao) err(401, 'Sessão inválida.');
     if (new Date(sessao.expires_at) < new Date()) err(401, 'Sessão expirada.');
@@ -884,7 +886,9 @@ function lojaPublica(l, ctx) {
 
   function superAdminLogout(token) {
     var tk = String(token || '').trim();
-    _db().superadmin_sessions = (_db().superadmin_sessions || []).filter(function(s) { return s.token !== tk; });
+    _db().superadmin_sessions = (_db().superadmin_sessions || []).filter(function(s) {
+      return !TokenCrypto.tokenConfere(s.token, tk, 'superadmin');
+    });
     DB.salvar('superadmin_sessions');
     return { ok: true };
   }
@@ -1921,9 +1925,11 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
      · conta criada pelo dono (já vinculada) → senha + código;
      · conta criada por autoatendimento (sem vínculo) → login+senha
        entram sem código e o app leva o usuário a vincular com o código. */
-  const _loginDepFalhas = new Map();
+  const _loginDepFalhas = new Map();   // chave: login|ip -> bloqueio curto (5 tentativas)
+  const _loginDepGlobais = new Map();  // chave: login -> teto global (25 tentativas na janela)
   const LOGIN_DEP_MAX = 5;
   const LOGIN_DEP_BLOQUEIO_MS = 15 * 60 * 1000;
+  const LOGIN_DEP_GLOBAL_MAX = 25;
 
   function loginDependente(dados) {
     const db = DB._d();
@@ -1935,34 +1941,67 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       err(400, 'Informe login e senha.');
     }
 
-    /* [SEGURANÇA] A chave do contador é só o login. Antes incluía o
-       codigo_unico informado, então variar o código a cada tentativa
-       criava um contador novo e permitia força bruta ilimitada da senha. */
-    const chave = login;
-    const falha = _loginDepFalhas.get(chave);
-    if (falha) {
-      if (falha.bloqueioAte && Date.now() >= falha.bloqueioAte) {
-        _loginDepFalhas.delete(chave); // bloqueio expirou: recomeça a contagem
-      } else if (Date.now() < falha.bloqueioAte) {
-        const min = Math.ceil((falha.bloqueioAte - Date.now()) / 60000);
+    /* [SEGURANÇA] Contador por login + IP: um atacante em um IP não
+       consegue mais bloquear o login de um funcionário conhecido com
+       só 5 erros (DoS de lockout). O teto global por login (25 erros
+       na janela de 15 min, somando IPs) continua barrando força bruta
+       distribuída. O IP vem do HttpCtx (mesma fonte do rate-limit do
+       /api/rpc), não de header controlado pelo cliente. */
+    const agoraDep = Date.now();
+    const ipDep = _ipDaRequisicaoApi();
+    const chave = login + '|' + ipDep;
+
+    if (_loginDepFalhas.size > 5000) {
+      for (const [k, r] of _loginDepFalhas) {
+        if ((!r.bloqueioAte || r.bloqueioAte <= agoraDep) &&
+            agoraDep - (r.ultimaEm || 0) > 30 * 60 * 1000) _loginDepFalhas.delete(k);
+      }
+    }
+    if (_loginDepGlobais.size > 5000) {
+      for (const [k, r] of _loginDepGlobais) {
+        if ((!r.bloqueioAte || r.bloqueioAte <= agoraDep) &&
+            agoraDep - (r.ultimaEm || 0) > 30 * 60 * 1000) _loginDepGlobais.delete(k);
+      }
+    }
+
+    const globalRec = _loginDepGlobais.get(login);
+    if (globalRec) {
+      if (globalRec.bloqueioAte && agoraDep >= globalRec.bloqueioAte) {
+        _loginDepGlobais.delete(login);
+      } else if (agoraDep < globalRec.bloqueioAte) {
+        const min = Math.ceil((globalRec.bloqueioAte - agoraDep) / 60000);
         err(429, 'Muitas tentativas. Aguarde ' + min + ' min para tentar novamente.');
       }
     }
-    if (_loginDepFalhas.size > 5000) {
-      const agoraLimpeza = Date.now();
-      for (const [k, r] of _loginDepFalhas) {
-        if ((!r.bloqueioAte || r.bloqueioAte <= agoraLimpeza) &&
-            agoraLimpeza - (r.ultimaEm || 0) > 30 * 60 * 1000) _loginDepFalhas.delete(k);
+
+    const falha = _loginDepFalhas.get(chave);
+    if (falha) {
+      if (falha.bloqueioAte && agoraDep >= falha.bloqueioAte) {
+        _loginDepFalhas.delete(chave); // bloqueio expirou: recomeça a contagem
+      } else if (agoraDep < falha.bloqueioAte) {
+        const min = Math.ceil((falha.bloqueioAte - agoraDep) / 60000);
+        err(429, 'Muitas tentativas. Aguarde ' + min + ' min para tentar novamente.');
       }
     }
 
     /* anti-enumeração: mensagens idênticas para qualquer combinação errada */
     const registrarFalhaDep = () => {
+      const agoraFalha = Date.now();
       const rec = _loginDepFalhas.get(chave) || { conta: 0, bloqueioAte: 0, ultimaEm: 0 };
+      if (rec.bloqueioAte && agoraFalha >= rec.bloqueioAte) { rec.conta = 0; rec.bloqueioAte = 0; }
       rec.conta++;
-      rec.ultimaEm = Date.now();
-      if (rec.conta >= LOGIN_DEP_MAX) rec.bloqueioAte = Date.now() + LOGIN_DEP_BLOQUEIO_MS;
+      rec.ultimaEm = agoraFalha;
+      if (rec.conta >= LOGIN_DEP_MAX) rec.bloqueioAte = agoraFalha + LOGIN_DEP_BLOQUEIO_MS;
       _loginDepFalhas.set(chave, rec);
+
+      let g = _loginDepGlobais.get(login);
+      if (!g || agoraFalha >= g.janelaAte) {
+        g = { conta: 0, janelaAte: agoraFalha + LOGIN_DEP_BLOQUEIO_MS, bloqueioAte: 0, ultimaEm: agoraFalha };
+      }
+      g.conta++;
+      g.ultimaEm = agoraFalha;
+      if (g.conta >= LOGIN_DEP_GLOBAL_MAX) g.bloqueioAte = agoraFalha + LOGIN_DEP_BLOQUEIO_MS;
+      _loginDepGlobais.set(login, g);
     };
     const negar = () => {
       registrarFalhaDep();
@@ -1977,7 +2016,12 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       u.role === 'dependente' &&
       String(u.email || '').toLowerCase() === login) || null;
 
-    if (!usuario || !Auth.verificarSenha(senha, usuario.password_hash)) {
+    if (!usuario || !usuario.password_hash) {
+      /* queima o mesmo custo de scrypt de uma verificação real */
+      if (typeof Auth.verificarSenhaDummy === 'function') Auth.verificarSenhaDummy(senha);
+      return codigo ? negar() : negarSemCodigo();
+    }
+    if (!Auth.verificarSenha(senha, usuario.password_hash)) {
       return codigo ? negar() : negarSemCodigo();
     }
 
@@ -2002,6 +2046,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       }
 
       _loginDepFalhas.delete(chave);
+      _loginDepGlobais.delete(login);
       const sessaoDep = Auth.criarSessao(usuario.id);
       _auditLog(usuario.id, 'login_sucesso');
       return {
@@ -2019,6 +2064,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     }
 
     _loginDepFalhas.delete(chave);
+    _loginDepGlobais.delete(login);
     const sessaoDep = Auth.criarSessao(usuario.id);
     _auditLog(usuario.id, 'login_sucesso');
     return {
@@ -4766,7 +4812,10 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const db = DB._d();
     const code = String(require('crypto').randomInt(1000, 10000));
     db._delete_codes = (db._delete_codes || []).filter(c => c.user_id !== user.id);
-    db._delete_codes.push({ user_id: user.id, code: code, attempts: 0, expires_at: Date.now() + 300000 });
+    db._delete_codes.push({
+      user_id: user.id, code: TokenCrypto.hashToken(code, 'delete'),
+      attempts: 0, expires_at: Date.now() + 300000
+    });
     DB.salvar();
 
     let enviado = false;
@@ -4801,7 +4850,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const user = sessao();
     const db = DB._d();
     const codes = (db._delete_codes || []).filter(c => c.user_id === user.id);
-    const match = codes.find(c => c.code === code && Date.now() < c.expires_at);
+    const match = codes.find(c => Date.now() < c.expires_at && TokenCrypto.tokenConfere(c.code, String(code == null ? '' : code), 'delete'));
     if (!match) {
       codes.forEach(c => { c.attempts = (c.attempts || 0) + 1; });
       const alvo = codes.find(c => c.attempts >= 5);

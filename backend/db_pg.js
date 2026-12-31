@@ -159,17 +159,23 @@ async function criarSessao(userId, opts) {
   const id = crypto.randomUUID();
   const token = crypto.randomBytes(32).toString('hex');
   await knex('sessions').insert({
-    id, user_id: userId, token, expires_at: expira,
+    id, user_id: userId, token: crypt.hashToken(token, 'session'), expires_at: expira,
     ip_address: (opts && opts.ip) || null,
     user_agent: (opts && opts.userAgent) || null
   });
   return { id, user_id: userId, token, expires_at: expira.toISOString() };
 }
 
-/* Devolve o usuário da sessão válida (ou null) — escopo global */
+/* Devolve o usuário da sessão válida (ou null) - escopo global.
+   Aceita tanto o hash h1 (novo) quanto o token em texto puro (legado). */
 async function usuarioDaSessao(token) {
   if (!token) return null;
-  const s = await knex('sessions').where('token', token).first();
+  const tokenHash = crypt.hashToken(token, 'session');
+  let q = knex('sessions').where('token', tokenHash);
+  /* legado só quando o valor apresentado não é um hash h1 (evita que o
+     próprio hash vazado do banco sirva como token) */
+  if (String(token).indexOf('h1:') !== 0) q = q.orWhere('token', token);
+  const s = await q.first();
   if (!s) return null;
   if (new Date(s.expires_at) <= new Date()) {
     await knex('sessions').where('id', s.id).del();
@@ -180,7 +186,7 @@ async function usuarioDaSessao(token) {
 
 async function revogarSessao(token) {
   if (!token) return;
-  await knex('sessions').where('token', token).del();
+  await knex('sessions').whereIn('token', [crypt.hashToken(token, 'session'), token]).del();
 }
 
 async function revogarSessoesUsuario(userId) {
@@ -204,7 +210,7 @@ async function criarCodigo(ident, code) {
     id,
     ident,
     phone: ehEmail(ident) ? '' : ident,
-    code,
+    code: crypt.hashToken(code, 'otp'),
     expires_at: new Date(agoraMs + 10 * 60 * 1000),
     attempts: 0,
     used: false,
@@ -212,7 +218,8 @@ async function criarCodigo(ident, code) {
     created_at: new Date()
   };
   await knex('sms_codes').insert(reg);
-  return reg;
+  /* o chamador precisa do código bruto para enviar por e-mail; o banco só tem o hash */
+  return Object.assign({}, reg, { code });
 }
 
 async function atualizarCodigo(id, patch) {
@@ -238,7 +245,9 @@ async function criarMagicToken({ userId, email }) {
   const id = crypto.randomUUID();
   const token = crypto.randomBytes(32).toString('hex');
   const expira = new Date(Date.now() + 15 * 60 * 1000);
-  await knex('magic_tokens').insert({ id, token, user_id: userId || null, email, expires_at: expira, used: false });
+  await knex('magic_tokens').insert({
+    id, token: crypt.hashToken(token, 'magic'), user_id: userId || null, email, expires_at: expira, used: false
+  });
   return { id, token, email, expires_at: expira.toISOString() };
 }
 
