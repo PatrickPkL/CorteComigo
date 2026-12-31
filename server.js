@@ -192,13 +192,30 @@ function headersPadrao(extra) {
     'Referrer-Policy': 'no-referrer',
     'X-XSS-Protection': '1; mode=block',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+    'Strict-Transport-Security': 'max-age=31536000',
+    /* Meta Pixel (cookie-consent.js) só carrega depois do consentimento de
+       marketing; os domínios dele ficam explicitamente allowlisted para não
+       quebrar a campanha. Se o Pixel deixar de existir, remova-os.
+       Google Identity Services (login.html) exige apenas os endpoints
+       oficiais /gsi/ (client, iframe, style e connect). */
     'Content-Security-Policy':
-      "default-src 'self'; script-src 'self'; " +
-      "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; " +
-      "font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; " +
-      "base-uri 'self'; form-action 'self'; upgrade-insecure-requests"
+      "default-src 'self'; script-src 'self' https://connect.facebook.net https://accounts.google.com/gsi/client; " +
+      "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; img-src 'self' data: blob: https:; " +
+      "font-src 'self' data:; connect-src 'self' https://connect.facebook.net https://www.facebook.com https://accounts.google.com/gsi/; " +
+      "frame-src 'self' https://accounts.google.com/gsi/; " +
+      "frame-ancestors 'none'; base-uri 'self'; form-action 'self'; upgrade-insecure-requests"
   };
   return Object.assign(base, extra || {});
+}
+
+/* Aplica os cabeçalhos em toda requisição ANTES do roteamento. Antes
+   headersPadrao() só era chamado em 3 respostas (boot e /magic-link) e
+   páginas, assets, JSON e redirects saíam sem CSP/XFO/nosniff/HSTS —
+   o que anulava a proteção na prática. writeHead() com um header de
+   mesmo nome (ex.: _BOOT_CSP) continua sobrescrevendo o valor daqui. */
+function aplicarHeadersPadrao(res) {
+  const h = headersPadrao();
+  for (const k of Object.keys(h)) res.setHeader(k, h[k]);
 }
 
 /* ---------------- compressão (gzip/brotli) ---------------- */
@@ -392,6 +409,28 @@ const _rateMap = new Map();
 const RATE_WINDOW_MS = _envInt('CC_RATE_WINDOW_MS', 60000, 1000, 3600000);
 const RATE_MAX = _envInt('CC_RATE_MAX', 1200, 10, 10000000);
 
+/* [SEGURANÇA] Limite específico do chat público (widget): o teto global
+   de 1200/min por IP permitia flood de mensagens, consumo da cota do
+   Gemini e de e-mails ao atendente sem autenticação. */
+const _chatRate = new Map();
+const CHAT_RATE_WINDOW_MS = 5 * 60 * 1000;
+const CHAT_ENVIAR_MAX = 20;
+const CHAT_BUSCAR_MAX = 60;
+
+/* [SEGURANÇA] Limite por IP mais rígido para métodos de autenticação que
+   fazem scrypt/bcrypt síncrono ou enviam e-mail (requestCode, loginComSenha,
+   redefinições etc.). O teto global de 1200/min permitia DoS de CPU/event
+   loop e abuso de envio de e-mail trocando a identidade a cada chamada. */
+const _authRate = new Map();
+const AUTH_RATE_WINDOW_MS = 10 * 60 * 1000;
+const AUTH_RATE_MAX = _envInt('CC_AUTH_RATE_MAX', 100, 10, 100000);
+const _AUTH_RATE_METHODS = new Set([
+  'requestCode', 'reenviarCodigo', 'reenviarCodigoIdentidade', 'verifyCode',
+  'loginComSenha', 'recuperarAcesso', 'solicitarRedefinicaoSenha',
+  'redefinirSenha', 'redefinirSenhaComCodigo', 'loginDependente',
+  'criarContaDependente', 'loginComGoogle'
+]);
+
 /* Atrás do proxy (Render) o remoteAddress é o IP do proxy, compartilhado
    por todos os clientes — o teto viraria global e estouraria com o polling
    do painel. Resolve o IP real do cliente via X-Forwarded-For (primeiro
@@ -430,6 +469,9 @@ setInterval(() => {
   for (const [k, rec] of _failedAuthByIdent) {
     if (agora >= rec.blockedUntil) _failedAuthByIdent.delete(k);
   }
+  for (const [k, rec] of _saLoginFalhas) {
+    if (agora >= rec.bloqueioAte && agora >= (rec.janelaInicio + SA_LOGIN_JANELA_MS)) _saLoginFalhas.delete(k);
+  }
 }, 10 * 60 * 1000);
 
 /* ---------------- auth-brute-force ---------------- */
@@ -443,6 +485,14 @@ const _failedAuthByIdent = new Map();
 const AUTH_FAIL_MAX_IDENT = 10;
 const AUTH_BLOCK_MS_IDENT = 30 * 60 * 1000; // 30 minutos
 
+/* [SEGURANÇA] Força bruta no login do super-admin (rota REST própria, fora
+   do rate-limit do /api/rpc). bcrypt.compareSync é síncrono: sem limite,
+   tentativas repetidas também travavam o event loop. */
+const _saLoginFalhas = new Map();
+const SA_LOGIN_MAX_TENTATIVAS = 5;
+const SA_LOGIN_BLOQUEIO_MS = 15 * 60 * 1000;
+const SA_LOGIN_JANELA_MS = 15 * 60 * 1000;
+
 /* Métodos RPC que exigem sessão válida (segunda camada de defesa) */
 const _authRequired = new Set([
   'criarAgendamento', 'listarAgendamentos', 'atualizarAgendamento',
@@ -452,11 +502,12 @@ const _authRequired = new Set([
   'minhaLoja', 'atualizarLoja', 'excluirLoja',
   'criarServico', 'atualizarServico', 'excluirServico',
   'criarProfissional', 'atualizarProfissional', 'desativarProfissional',
+  'profissionaisDaLojaAdmin',
   'meuCodigoEmpresa', 'listarDependentes', 'criarDependente', 'excluirDependente',
   'vincularDependente', 'sairDeDependente', 'desvincularDependente', 'desvincularMinhaConta',
   'salvarHorariosLoja', 'atualizarLinhaHorario',
   'listarExcecoes', 'criarExcecao', 'excluirExcecao',
-  'minhaAssinatura', 'trocarPlano', 'cancelarAssinatura',
+  'minhaAssinatura', 'acessoLiberado', 'trocarPlano', 'cancelarAssinatura',
   'minhasNotificacoes', 'naoLidasCount', 'marcarNotificacaoLida', 'marcarTodasLidas',
   'mePerfil', 'atualizarMe', 'atualizarPreferencias', 'excluirMinhaConta',
   'exportarMeusDados', 'revogarConsentimento', 'solicitarExclusao',
@@ -492,6 +543,15 @@ const _authRequired = new Set([
    REST próprias com needAuth() + rate-limit. */
 const _RPC_BLOQUEADOS = new Set([
   'err', '_auditLog', 'processarEventoWebhook',
+  'agendamentoPublico',
+  /* [SEGURANÇA] plumbing interno (payments.js usa via window.API); não é
+     chamado pelo frontend e expunha plano/assinatura de qualquer loja. */
+  'planoEfetivo',
+  /* [SEGURANÇA] dispara o lote global de lembretes (e-mails para todos os
+     salões). É chamado só pelo job interno do servidor (__CC_INTERNAL) e
+     pelo painel, que continua funcionando com o job de 30 min — não pode
+     ficar exposto no RPC público. */
+  'gerarLembretesAmanha',
   'definirModoGratuito',
   'superAdminLogin', 'superAdminAuth', 'superAdminLogout',
   'saListarLojas', 'saListarUsuarios', 'saBuscarContaPorEmail', 'saAtualizarConta', 'saDetalheLoja',
@@ -651,6 +711,45 @@ function handleRpc(req, res) {
       return json(res, 401, { ok: false, error: 'Sessão expirada. Faça login novamente.' });
     }
 
+    /* [SEGURANÇA] rate-limit específico do chat público por IP */
+    if (_RPC_BOT.has(metodo)) {
+      const agoraChat = Date.now();
+      const recChat = _chatRate.get(ip);
+      const limiteChat = metodo === 'chatEnviar' ? CHAT_ENVIAR_MAX : CHAT_BUSCAR_MAX;
+      if (!recChat || agoraChat >= recChat.reset) {
+        _chatRate.set(ip, { count: 1, reset: agoraChat + CHAT_RATE_WINDOW_MS });
+      } else {
+        recChat.count++;
+        if (recChat.count > limiteChat) {
+          const retryAfter = Math.ceil((recChat.reset - agoraChat) / 1000);
+          res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(retryAfter) });
+          return res.end(JSON.stringify({ ok: false, status: 429, error: 'Muitas mensagens. Aguarde ' + retryAfter + 's.' }));
+        }
+      }
+      if (_chatRate.size > 5000) {
+        for (const [k, r] of _chatRate) if (agoraChat >= r.reset) _chatRate.delete(k);
+      }
+    }
+
+    /* [SEGURANÇA] rate-limit por IP para métodos de autenticação caros */
+    if (_AUTH_RATE_METHODS.has(metodo)) {
+      const agoraAuth = Date.now();
+      const recAuth = _authRate.get(ip);
+      if (!recAuth || agoraAuth >= recAuth.reset) {
+        _authRate.set(ip, { count: 1, reset: agoraAuth + AUTH_RATE_WINDOW_MS });
+      } else {
+        recAuth.count++;
+        if (recAuth.count > AUTH_RATE_MAX) {
+          const retryAfter = Math.ceil((recAuth.reset - agoraAuth) / 1000);
+          res.writeHead(429, { 'Content-Type': 'application/json', 'Retry-After': String(retryAfter) });
+          return res.end(JSON.stringify({ ok: false, status: 429, error: 'Muitas tentativas. Aguarde ' + Math.ceil(retryAfter / 60) + ' min.' }));
+        }
+      }
+      if (_authRate.size > 5000) {
+        for (const [k, r] of _authRate) if (agoraAuth >= r.reset) _authRate.delete(k);
+      }
+    }
+
     /* argumentos: apenas array; qualquer outra forma é rejeitada.
        Sanitiza __proto__/prototype/constructor em payloads aninhados. */
     const argList = Array.isArray(args) ? args.map(a => sanitizarParams(a, 0)) : [];
@@ -673,7 +772,7 @@ function handleRpc(req, res) {
         return json(res, 401, { ok: false, error: 'Sessão expirada. Faça login novamente.' });
       }
       let u = null;
-      try { u = HttpCtx.rodar({ token: tokenReq, http: true }, () => Auth.usuarioAtual()); }
+      try { u = HttpCtx.rodar({ token: tokenReq, http: true, ip: ip }, () => Auth.usuarioAtual()); }
       catch (e) { u = null; }
       if (!u) {
         return json(res, 401, { ok: false, error: 'Sessão expirada. Faça login novamente.' });
@@ -693,7 +792,7 @@ function handleRpc(req, res) {
       }
     }
 
-    return HttpCtx.rodar({ token: tokenReq, http: true }, () => {
+    return HttpCtx.rodar({ token: tokenReq, http: true, ip: ip }, () => {
     /* Cache de leitura pública: resposta idêntica para todos os usuários. */
     const ttlCache = _RPC_CACHE_PUBLICO.get(metodo) || 0;
     let chaveCache = null;
@@ -905,7 +1004,7 @@ function handlePublicGet(req, res, pathname, url) {
     }, cacheNoStore);
   }
 
-  return HttpCtx.rodar({ token: null, http: true }, function () {
+  return HttpCtx.rodar({ token: null, http: true, ip: ipDoRequest(req) }, function () {
     try {
       const ttl = _RPC_CACHE_PUBLICO.get(metodo) || 0;
       let chave = null;
@@ -968,11 +1067,39 @@ function handleSuperAdmin(req, res, pathname, url) {
     return true;
   }
 
-  /* POST /api/super-admin/login — sem auth */
+  /* POST /api/super-admin/login — sem auth (com bloqueio por força bruta) */
   if (rota === 'login' && req.method === 'POST') {
+    const ipLogin = ipDoRequest(req);
+    const falhaSa = _saLoginFalhas.get(ipLogin);
+    if (falhaSa && Date.now() < falhaSa.bloqueioAte) {
+      const minSa = Math.ceil((falhaSa.bloqueioAte - Date.now()) / 60000);
+      json(res, 429, { ok: false, error: 'Muitas tentativas. Aguarde ' + minSa + ' min para tentar novamente.' });
+      return;
+    }
     return readBody().then(dados => {
-      const r = API.superAdminLogin(dados);
-      json(res, 200, { ok: true, data: r });
+      try {
+        const r = API.superAdminLogin(dados);
+        _saLoginFalhas.delete(ipLogin);
+        json(res, 200, { ok: true, data: r });
+      } catch (e) {
+        const st = (e && e.status) || 400;
+        if (st === 401) {
+          const agora = Date.now();
+          const rec = _saLoginFalhas.get(ipLogin) || { conta: 0, janelaInicio: agora, bloqueioAte: 0 };
+          if (agora - rec.janelaInicio > SA_LOGIN_JANELA_MS) {
+            rec.conta = 0; rec.janelaInicio = agora; rec.bloqueioAte = 0;
+          }
+          rec.conta++;
+          if (rec.conta >= SA_LOGIN_MAX_TENTATIVAS) {
+            rec.bloqueioAte = agora + SA_LOGIN_BLOQUEIO_MS;
+            _saLoginFalhas.set(ipLogin, rec);
+            const minSa = Math.ceil(SA_LOGIN_BLOQUEIO_MS / 60000);
+            return json(res, 429, { ok: false, error: 'Muitas tentativas. Aguarde ' + minSa + ' min para tentar novamente.' });
+          }
+          _saLoginFalhas.set(ipLogin, rec);
+        }
+        json(res, st, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' });
+      }
     }).catch(e => json(res, (e && e.status) || 400, { ok: false, error: (e && (e.error || e.message)) || 'Erro.' }));
   }
 
@@ -1793,11 +1920,44 @@ function processarRequisicao(req, res) {
       /* resposta mínima — sem versão/stack/nome de servidor.
          Inclui estado do sync e métricas de processo (sem dados sensíveis). */
       const corpo = { ok, ready: true };
+      /* [SEGURANÇA] /health é público: expõe apenas o estado, nunca as
+         mensagens cruas de erro do Postgres/Supabase (nomes de tabela,
+         host, detalhes de conexão etc.). */
       try {
-        if (global.DB && typeof global.DB.statusSync === 'function') corpo.sync = global.DB.statusSync();
+        if (global.DB && typeof global.DB.statusSync === 'function') {
+          const st = global.DB.statusSync() || {};
+          corpo.sync = {
+            emAndamento: !!st.emAndamento,
+            filaPendente: !!st.filaPendente,
+            pendentes: Number(st.pendentes) || 0,
+            colecoesComErro: (Array.isArray(st.colecoesComErro) ? st.colecoesComErro : []).map(function (c) {
+              if (typeof c === 'string') return { colecao: c };
+              return { colecao: c && c.colecao, tentativas: c && c.tentativas };
+            }),
+            colecoesSujas: Array.isArray(st.colecoesSujas) ? st.colecoesSujas : [],
+            ultimoErroEm: st.ultimoErroEm
+              ? { colecao: st.ultimoErroEm.colecao, em: st.ultimoErroEm.em, tentativas: st.ultimoErroEm.tentativas }
+              : null,
+            ultimoOkEm: st.ultimoOkEm || null,
+            passadas: Number(st.passadas) || 0,
+            processadas: Number(st.processadas) || 0,
+            chunk: st.chunk
+          };
+        }
       } catch (e) { /* opcional */ }
       try {
-        if (global.DB && typeof global.DB.statusConfig === 'function') corpo.config = global.DB.statusConfig();
+        if (global.DB && typeof global.DB.statusConfig === 'function') {
+          const cf = global.DB.statusConfig() || {};
+          corpo.config = {
+            emAndamento: !!cf.emAndamento,
+            ultimaEm: cf.ultimaEm || null,
+            ultimaOkEm: cf.ultimaOkEm || null,
+            ultimoErroEm: cf.ultimoErroEm || null,
+            ultimoErro: cf.ultimoErro ? true : null,
+            alteracoes: Number(cf.alteracoes) || 0,
+            pulou: Number(cf.pulou) || 0
+          };
+        }
       } catch (e) { /* opcional */ }
       try {
         const m = _metrics ? _metrics.snapshot() : null;
@@ -1850,7 +2010,10 @@ function processarRequisicao(req, res) {
   res.end('Método não permitido');
 }
 
-const server = http.createServer(processarRequisicao);
+const server = http.createServer(function (req, res) {
+  aplicarHeadersPadrao(res);
+  processarRequisicao(req, res);
+});
 
 /* Endurecimento do servidor HTTP (uso profissional):
    - keepAliveTimeout > headersTimeout evita 502 intermitente atrás de proxy;

@@ -30,7 +30,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     const preview = document.getElementById('foto-perfil-preview');
     if (preview && l.logo_url) {
-      preview.innerHTML = '<img src="' + esc(l.logo_url) + '" alt="Logo do salão">';
+      preview.innerHTML = '<img src="' + esc(urlImagemSegura(l.logo_url)) + '" alt="Logo do salão">';
     }
   }
 
@@ -91,7 +91,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const item = document.createElement('div');
       item.className = 'gallery-item';
       item.innerHTML =
-        '<div class="gallery-img"><img src="' + esc(f.url) + '" alt="Foto do salão"></div>' +
+        '<div class="gallery-img"><img src="' + esc(urlImagemSegura(f.url)) + '" alt="Foto do salão"></div>' +
         '<div class="gallery-actions">' +
           '<button type="button" class="gallery-btn-capa" title="Definir como capa">★</button>' +
           '<button type="button" class="gallery-remove" title="Remover">&times;</button>' +

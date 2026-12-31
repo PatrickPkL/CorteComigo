@@ -11,6 +11,8 @@ window.API = (function () {
 
   var Mailer = require('./mailer');
   var MailQueue = require('./mailqueue');
+  var HttpCtx = null;
+  try { HttpCtx = require('./httpctx'); } catch (e) { HttpCtx = null; }
   /* ================= helpers ================= */
 
   function _db() { return DB._d(); }
@@ -618,8 +620,11 @@ function lojaPublica(l, ctx) {
       /* RF-035: definir o intervalo também habilita a agenda para o cliente */
       shop.horarios_configurados = 1;
     }
+    /* [SEGURANÇA] logo_url/cover_url saíram do patch genérico: só podem ser
+       alterados por definirLogo/definirCapa (que validam a imagem). Antes
+       um patch direto podia gravar qualquer string (ex.: data:image/svg+xml). */
     const campos = ['name', 'description', 'phone', 'email', 'whatsapp',
-      'instagram', 'address', 'city', 'uf', 'logo_url', 'cover_url', 'tags',
+      'instagram', 'address', 'city', 'uf', 'tags',
       'lat', 'lng'];
     campos.forEach(c => {
       if (patch[c] !== undefined) shop[c] = patch[c];
@@ -1492,22 +1497,41 @@ function lojaPublica(l, ctx) {
     return { ...servico, effective_price: (link && link.price_override != null) ? link.price_override : servico.price };
   }
 
-  function profissionaisDaLoja(shopId, apenasAtivos) {
+  function _profissionaisDaLojaCampos(shopId, apenasAtivos, incluirTelefone) {
     const db = DB._d();
     return db.professionals
       .filter(p => p.barbershop_id == shopId && (!apenasAtivos || p.is_active))
-      .map(p => ({
-        id: p.id, name: p.name, phone: p.phone || '', color: p.color,
-        bio: p.bio || '', is_active: p.is_active, created_at: p.created_at,
-        services: db.professional_services
-          .filter(ps => ps.professional_id === p.id)
-          .map(ps => {
-            const svc = db.services.find(s => s.id === ps.service_id);
-            return svc
-              ? { id: svc.id, name: svc.name, duration_min: svc.duration_min, price: svc.price, active: svc.active, effective_price: ps.price_override ?? svc.price }
-              : null;
-          }).filter(Boolean)
-      }));
+      .map(p => {
+        const item = {
+          id: p.id, name: p.name, color: p.color,
+          bio: p.bio || '', is_active: p.is_active, created_at: p.created_at,
+          services: db.professional_services
+            .filter(ps => ps.professional_id === p.id)
+            .map(ps => {
+              const svc = db.services.find(s => s.id === ps.service_id);
+              return svc
+                ? { id: svc.id, name: svc.name, duration_min: svc.duration_min, price: svc.price, active: svc.active, effective_price: ps.price_override ?? svc.price }
+                : null;
+            }).filter(Boolean)
+        };
+        if (incluirTelefone) item.phone = p.phone || '';
+        return item;
+      });
+  }
+
+  function profissionaisDaLoja(shopId, apenasAtivos) {
+    /* [SEGURANÇA/LGPD] Não expõe telefone: este resultado é público
+       (paginaPublica / GET /api/public/salao / RPC cacheada). A equipe
+       recebe o telefone pelo endpoint autenticado profissionaisDaLojaAdmin. */
+    return _profissionaisDaLojaCampos(shopId, apenasAtivos, false);
+  }
+
+  function profissionaisDaLojaAdmin(shopId, apenasAtivos) {
+    const { shop } = exigirEquipe();
+    if (shopId != null && String(shopId) !== String(shop.id)) {
+      err(403, 'Você só pode consultar a equipe do próprio salão.');
+    }
+    return _profissionaisDaLojaCampos(shop.id, !!apenasAtivos, true);
   }
 
   /* HH:MM → minutos; null/vazio/inválido = null */
@@ -1685,17 +1709,19 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     );
 
     /* vínculos com serviços */
-    if (Array.isArray(dados.service_ids)) substituirVinculos(prof.id, dados.service_ids);
+    if (Array.isArray(dados.service_ids)) substituirVinculos(prof.id, dados.service_ids, shop.id);
 
     DB.salvar(['users', 'professionals', 'working_hours', 'professional_services']);
     return prof;
   }
 
-  function substituirVinculos(profId, serviceIds) {
+  function substituirVinculos(profId, serviceIds, shopId) {
     const db = DB._d();
     db.professional_services = db.professional_services.filter(ps => ps.professional_id !== profId);
     serviceIds.forEach(sid => {
-      if (!db.services.some(s => s.id == sid)) return;
+      /* [SEGURANÇA] Só vincula serviços da PRÓPRIA loja (antes aceitava
+         ID de serviço de outro salão, criando vínculo cross-tenant). */
+      if (!db.services.some(s => s.id == sid && s.barbershop_id == shopId)) return;
       db.professional_services.push({ professional_id: profId, service_id: sid, price_override: null });
     });
   }
@@ -1909,26 +1935,41 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       err(400, 'Informe login e senha.');
     }
 
-    const chave = codigo ? (codigo + '|' + login) : ('sem-codigo|' + login);
+    /* [SEGURANÇA] A chave do contador é só o login. Antes incluía o
+       codigo_unico informado, então variar o código a cada tentativa
+       criava um contador novo e permitia força bruta ilimitada da senha. */
+    const chave = login;
     const falha = _loginDepFalhas.get(chave);
-    if (falha && Date.now() < falha.bloqueioAte) {
-      const min = Math.ceil((falha.bloqueioAte - Date.now()) / 60000);
-      err(429, 'Muitas tentativas. Aguarde ' + min + ' min para tentar novamente.');
+    if (falha) {
+      if (falha.bloqueioAte && Date.now() >= falha.bloqueioAte) {
+        _loginDepFalhas.delete(chave); // bloqueio expirou: recomeça a contagem
+      } else if (Date.now() < falha.bloqueioAte) {
+        const min = Math.ceil((falha.bloqueioAte - Date.now()) / 60000);
+        err(429, 'Muitas tentativas. Aguarde ' + min + ' min para tentar novamente.');
+      }
+    }
+    if (_loginDepFalhas.size > 5000) {
+      const agoraLimpeza = Date.now();
+      for (const [k, r] of _loginDepFalhas) {
+        if ((!r.bloqueioAte || r.bloqueioAte <= agoraLimpeza) &&
+            agoraLimpeza - (r.ultimaEm || 0) > 30 * 60 * 1000) _loginDepFalhas.delete(k);
+      }
     }
 
     /* anti-enumeração: mensagens idênticas para qualquer combinação errada */
-    const negar = () => {
-      const rec = _loginDepFalhas.get(chave) || { conta: 0, bloqueioAte: 0 };
+    const registrarFalhaDep = () => {
+      const rec = _loginDepFalhas.get(chave) || { conta: 0, bloqueioAte: 0, ultimaEm: 0 };
       rec.conta++;
+      rec.ultimaEm = Date.now();
       if (rec.conta >= LOGIN_DEP_MAX) rec.bloqueioAte = Date.now() + LOGIN_DEP_BLOQUEIO_MS;
       _loginDepFalhas.set(chave, rec);
+    };
+    const negar = () => {
+      registrarFalhaDep();
       err(401, 'Login, senha ou código único incorretos.');
     };
     const negarSemCodigo = () => {
-      const rec = _loginDepFalhas.get('sem-codigo|' + login) || { conta: 0, bloqueioAte: 0 };
-      rec.conta++;
-      if (rec.conta >= LOGIN_DEP_MAX) rec.bloqueioAte = Date.now() + LOGIN_DEP_BLOQUEIO_MS;
-      _loginDepFalhas.set('sem-codigo|' + login, rec);
+      registrarFalhaDep();
       err(401, 'Login ou senha incorretos.');
     };
 
@@ -1961,10 +2002,10 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       }
 
       _loginDepFalhas.delete(chave);
-      Auth.criarSessao(usuario.id);
+      const sessaoDep = Auth.criarSessao(usuario.id);
       _auditLog(usuario.id, 'login_sucesso');
       return {
-        token: localStorage.getItem('token'),
+        token: sessaoDep.token,
         user: Auth.publicUser(usuario),
         barbershop: Auth.salaoDoUsuario(usuario),
         link_pendente: false
@@ -1978,10 +2019,10 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     }
 
     _loginDepFalhas.delete(chave);
-    Auth.criarSessao(usuario.id);
+    const sessaoDep = Auth.criarSessao(usuario.id);
     _auditLog(usuario.id, 'login_sucesso');
     return {
-      token: localStorage.getItem('token'),
+      token: sessaoDep.token,
       user: Auth.publicUser(usuario),
       barbershop: null,
       link_pendente: true
@@ -2079,6 +2120,20 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     };
   }
 
+  /* [SEGURANÇA] Ao sair da equipe, o ex-funcionário não pode continuar
+     vinculado a agendamentos/cadastros de clientes do salão (dados legados
+     de quando o painel gravava o user_id do funcionário). */
+  function _limparVinculosDeFuncionario(db, shopId, userId) {
+    (db.appointments || []).forEach(function(a) {
+      if (a.barbershop_id === shopId && a.user_id === userId && a.origin === 'admin') {
+        a.user_id = null;
+      }
+    });
+    (db.clients || []).forEach(function(c) {
+      if (c.barbershop_id === shopId && c.user_id === userId) c.user_id = null;
+    });
+  }
+
   /* O próprio dependente pode deixar de ser dependente (vira cliente). */
   function sairDeDependente() {
     const user = sessao();
@@ -2090,8 +2145,9 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const shopId = conta.barbershop_id;
     conta.role = 'cliente';
     conta.barbershop_id = null;
+    _limparVinculosDeFuncionario(db, shopId, conta.id);
     _auditLog(conta.id, 'desvincular_dependente', { barbershop_id: shopId, via: 'proprio' });
-    DB.salvar('users');
+    DB.salvar(['users', 'appointments', 'clients']);
     return { ok: true, user: Auth.publicUser(conta) };
   }
 
@@ -2105,8 +2161,9 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     if (!alvo) err(404, 'Funcionário não encontrado nesta empresa.');
     alvo.role = 'cliente';
     alvo.barbershop_id = null;
+    _limparVinculosDeFuncionario(db, shop.id, alvo.id);
     _auditLog(user.id, 'desvincular_dependente', { dependente_id: alvo.id, via: user.role });
-    DB.salvar('users');
+    DB.salvar(['users', 'appointments', 'clients']);
     return { ok: true, id: alvo.id };
   }
 
@@ -2153,7 +2210,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       );
     }
 
-    if (Array.isArray(patch.service_ids)) substituirVinculos(prof.id, patch.service_ids);
+    if (Array.isArray(patch.service_ids)) substituirVinculos(prof.id, patch.service_ids, shop.id);
 
     DB.salvar(['professionals', 'working_hours', 'professional_services']);
     return prof;
@@ -2247,10 +2304,17 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     if (!dados.starts_at) err(400, 'Informe a data inicial da folga.');
     const TIPOS_EXC = ['folga', 'fechamento', 'feriado', 'evento'];
     const type = TIPOS_EXC.indexOf(dados.type) >= 0 ? dados.type : 'folga';
+    let excProfId = dados.professional_id || null;
+    if (excProfId) {
+      /* [SEGURANÇA] O profissional da exceção precisa pertencer à loja. */
+      const profDaLoja = DB._d().professionals.some(p =>
+        p.id == excProfId && p.barbershop_id === shop.id);
+      if (!profDaLoja) err(400, 'Profissional inválido para esta loja.');
+    }
     const exc = {
       id: DB.proximoId(),
       barbershop_id: shop.id,
-      professional_id: dados.professional_id || null,
+      professional_id: excProfId,
       type: type,
       starts_at: dados.starts_at,
       ends_at: dados.ends_at || null,
@@ -2536,6 +2600,32 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
 
   const STATUS_VALIDOS = ['pendente', 'confirmado', 'concluido', 'nao_compareceu', 'cancelado'];
 
+  /* Data/hora de calendário REAL (rejeita 2026-02-31, 25:99 etc.). */
+  function _dataHoraValida(date, hora) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(String(date || '')) ||
+        !/^\d{2}:\d{2}$/.test(String(hora || ''))) return false;
+    const y = Number(date.slice(0, 4)), m = Number(date.slice(5, 7)), d = Number(date.slice(8, 10));
+    const hh = Number(hora.slice(0, 2)), mm = Number(hora.slice(3, 5));
+    if (m < 1 || m > 12 || d < 1 || d > 31 || hh > 23 || mm > 59) return false;
+    const dt = new Date(y, m - 1, d, hh, mm, 0, 0);
+    return dt.getFullYear() === y && dt.getMonth() === m - 1 && dt.getDate() === d &&
+      dt.getHours() === hh && dt.getMinutes() === mm;
+  }
+
+  /* O contato do agendamento pertence à própria conta? Usado para só
+     vincular o cadastro de cliente (clients.user_id) quando os dados
+     batem com o telefone/e-mail da conta autenticada. */
+  function _contatoDoUsuarioConfere(userId, tel, email) {
+    if (!userId) return false;
+    const u = DB._d().users.find(x => x.id === userId);
+    if (!u) return false;
+    const telU = String(u.phone || '').replace(/\D/g, '');
+    const emU = String(u.email || '').toLowerCase().trim();
+    const t = String(tel || '').replace(/\D/g, '');
+    const e = String(email || '').toLowerCase().trim();
+    return !!((t && telU && t === telU) || (e && emU && e === emU));
+  }
+
   function itensDoAgendamento(agId, ctx) {
     const lista = ctx && ctx.itensPorAg
       ? (ctx.itensPorAg.get(String(agId)) || [])
@@ -2552,11 +2642,6 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       ? (ctx && ctx.profPorId
         ? ctx.profPorId.get(a.professional_id)
         : db.professionals.find(p => p.id === a.professional_id))
-      : null;
-    const cliente = a.client_id
-      ? (ctx && ctx.cliPorId
-        ? ctx.cliPorId.get(a.client_id)
-        : db.clients.find(c => c.id === a.client_id))
       : null;
     const loja = ctx && ctx.lojaPorId
       ? ctx.lojaPorId.get(a.barbershop_id)
@@ -2581,10 +2666,10 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       cancellation_reason: a.cancellation_reason || null,
       notes: a.notes || null,
       created_at: a.created_at,
-      services: itensDoAgendamento(a.id, ctx),
-      client_metrics: cliente
-        ? { total_visits: cliente.total_visits, total_spent: cliente.total_spent }
-        : null
+      services: itensDoAgendamento(a.id, ctx)
+      /* [SEGURANÇA] client_metrics (total_visits/total_spent) saiu daqui:
+         era devolvido em criarAgendamento/getAgendamento e podia expor
+         métricas de um cadastro de cliente que não era do requisitante. */
     };
   }
 
@@ -2595,30 +2680,39 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
   function upsertCliente(shopId, dados, userId) {
     const db = DB._d();
     const tel = String(dados.client_phone || '').replace(/\D/g, '');
+    const em = String(dados.client_email || '').toLowerCase().trim();
+    const nome = String(dados.client_name || '').trim();
     let c = null;
-    if (tel) c = db.clients.find(x => x.barbershop_id == shopId && x.phone === tel);
-    if (!c && dados.client_email) {
-      const em = String(dados.client_email).toLowerCase().trim();
-      c = db.clients.find(x => x.barbershop_id == shopId &&
-        String(x.email || '').toLowerCase().trim() === em);
+    /* [SEGURANÇA] Não casa mais por NOME (nome não é identificador e
+       permitia a um cliente sequestrar o cadastro de outra pessoa).
+       Telefone/e-mail só casam quando o outro contato não conflita. */
+    if (tel) {
+      const porTel = db.clients.find(x => x.barbershop_id == shopId && x.phone === tel);
+      if (porTel && (!em || !porTel.email || String(porTel.email).toLowerCase().trim() === em)) {
+        c = porTel;
+      }
     }
-    if (!c && dados.client_name) {
-      c = db.clients.find(x => x.barbershop_id == shopId &&
-        x.name.toLowerCase().trim() === String(dados.client_name).toLowerCase().trim());
+    if (!c && em) {
+      const porEmail = db.clients.find(x => x.barbershop_id == shopId &&
+        String(x.email || '').toLowerCase().trim() === em);
+      if (porEmail && (!tel || !porEmail.phone || porEmail.phone === tel)) c = porEmail;
     }
     if (c) {
-      c.name = c.name || dados.client_name;
-      c.phone = tel || c.phone;
-      c.email = dados.client_email || c.email;
+      /* [SEGURANÇA] Não sobrescreve telefone/e-mail/name já cadastrados:
+         um terceiro não altera os dados de contato de outro cadastro.
+         Só completa campos vazios. */
+      if (!c.name && nome) c.name = nome;
+      if (!c.phone && tel) c.phone = tel;
+      if (!c.email && em) c.email = em;
       if (!c.user_id && userId) c.user_id = userId;
       return c;
     }
     c = {
       id: DB.proximoId(),
       barbershop_id: shopId,
-      name: dados.client_name,
+      name: nome,
       phone: tel,
-      email: dados.client_email || '',
+      email: em,
       notes: '',
       total_visits: 0, total_spent: 0, last_visit_at: null,
       user_id: userId || null,
@@ -2659,8 +2753,16 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     }
 
     /* assinatura em dia é exigida para agendamentos públicos também —
-       link de agendamento para de funcionar quando a assinatura expira. */
-    if (!acessoLiberado(shop.id)) {
+       link de agendamento para de funcionar quando a assinatura expira.
+       [CORREÇÃO] acessoLiberado é mesclada em window.API por payments.js;
+       não existe como identificador global — a chamada direta lançava
+       ReferenceError e quebrava toda criação de agendamento. */
+    let liberado = false;
+    try {
+      liberado = typeof window.API.acessoLiberado === 'function' &&
+        !!window.API.acessoLiberado(shop.id);
+    } catch (e) { liberado = false; }
+    if (!liberado) {
       err(402, 'Esta barbearia está com a assinatura inativa. O agendamento online está temporariamente indisponível.');
     }
     /* staff pelo painel: exige feature 'agendar' além da assinatura */
@@ -2672,8 +2774,19 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     const date = String(payload.date || '');
     const hora = String(payload.start_time || payload.hora || '');
     const clientName = String(payload.client_name || '').trim();
+    const clientEmail = String(payload.client_email || '').trim().toLowerCase();
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) err(400, 'Data inválida.');
     if (!/^\d{2}:\d{2}$/.test(hora)) err(400, 'Horário inválido.');
+    if (!_dataHoraValida(date, hora)) err(400, 'Data ou horário inválido.');
+    /* [SEGURANÇA] Cliente online não agenda em data/hora passada. Staff
+       pelo painel ainda pode lançar atendimento retroativo. */
+    if (!origemPainel) {
+      const hojeCli = DB.hojeISO();
+      const agoraCli = DB.agoraMinutos();
+      if (date < hojeCli || (date === hojeCli && DB.hhmmToMin(hora) < agoraCli)) {
+        err(400, 'Não é possível agendar em data ou horário passado.');
+      }
+    }
     if (!clientName) err(400, 'Nome do cliente é obrigatório.');
 
     /* bloqueio: cliente bloqueado pelo salão não consegue agendar */
@@ -2743,13 +2856,18 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       barbershop_id: shop.id,
       client_id: null,
       professional_id: profId,
-      user_id: user ? user.id : null,
+      /* [SEGURANÇA] Agendamento criado pelo painel pertence ao cliente do
+         salão, não ao funcionário que o lançou (antes user_id virava o
+         staff e podia levar junto o cadastro de clientes/exportação LGPD). */
+      user_id: origemPainel ? null : (user ? user.id : null),
       client_name: clientName,
       client_phone: String(payload.client_phone || ''),
-      client_email: String(payload.client_email || ''),
+      client_email: clientEmail,
       starts_at: startsAt,
       ends_at: endsAt,
-      status: STATUS_VALIDOS.includes(payload.status) ? payload.status : 'pendente',
+      /* [SEGURANÇA] Cliente online não escolhe status inicial (sempre
+         'pendente'); só a equipe pelo painel pode criar já confirmado etc. */
+      status: (origemPainel && STATUS_VALIDOS.includes(payload.status)) ? payload.status : 'pendente',
       origin,
       price_total: precoTotal,
       cancellation_reason: null,
@@ -2768,12 +2886,15 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       duration_snapshot: s.duration_min
     }));
 
-    /* resolução de cliente */
+    /* resolução de cliente — só vincula à conta quando o contato informado
+       bate com o telefone/e-mail da própria conta (nunca por nome). */
+    const clienteUserId = (!origemPainel && user &&
+      _contatoDoUsuarioConfere(user.id, telCli, clientEmail)) ? user.id : null;
     ag.client_id = upsertCliente(shop.id, {
       client_name: clientName,
       client_phone: ag.client_phone,
       client_email: ag.client_email
-    }, user ? user.id : null).id;
+    }, clienteUserId).id;
 
     DB.salvar(['appointments', 'appointment_services', 'clients']);
 
@@ -2959,6 +3080,18 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
         novaHora = String(patch.start_time || patch.hora);
         if (!/^\d{2}:\d{2}$/.test(novaHora)) err(400, 'Horário inválido.');
       }
+      const estaReagendando = patch.date !== undefined ||
+        patch.start_time !== undefined || patch.hora !== undefined;
+      if (estaReagendando) {
+        if (!_dataHoraValida(novaData, novaHora)) err(400, 'Data ou horário inválido.');
+        if (!ehEquipe) {
+          const hojeAg = DB.hojeISO();
+          const agoraAg = DB.agoraMinutos();
+          if (novaData < hojeAg || (novaData === hojeAg && DB.hhmmToMin(novaHora) < agoraAg)) {
+            err(400, 'Não é possível reagendar para data ou horário passado.');
+          }
+        }
+      }
       if (patch.professional_id !== undefined && ehEquipe) {
         const pid = patch.professional_id ? String(patch.professional_id) : null;
         if (pid) {
@@ -3001,11 +3134,13 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     /* RF-042: ao concluir, cria/atualiza cliente e incrementa métricas
        apenas se ainda não havia client_id (DT-11) */
     if (novoStatus === 'concluido' && statusAnterior !== 'concluido' && !ag.client_id) {
+      const uidCli = _contatoDoUsuarioConfere(ag.user_id, ag.client_phone, ag.client_email)
+        ? ag.user_id : null;
       const c = upsertCliente(ag.barbershop_id, {
         client_name: ag.client_name,
         client_phone: ag.client_phone,
         client_email: ag.client_email
-      }, ag.user_id);
+      }, uidCli);
       ag.client_id = c.id;
       c.total_visits += 1;
       c.total_spent += Number(ag.price_total || 0);
@@ -3303,8 +3438,12 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     linhas.sort((a, b) => a.starts_at.localeCompare(b.starts_at));
 
     function campo(v) {
-      const s = v == null ? '' : String(v);
-      return /[;"\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+      let s = v == null ? '' : String(v);
+      /* [SEGURANÇA] CSV/formula injection: Excel/LibreOffice interpretam
+         células iniciadas por = + - @ (e tab/CR) como fórmulas. Prefixa com
+         apóstrofo para forçar texto. */
+      if (/^[=+\-@\t\r]/.test(s)) s = "'" + s;
+      return /[;"\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
     }
 
     const cab = ['ID', 'Cliente', 'Telefone', 'Email', 'Data Início', 'Data Fim',
@@ -3847,12 +3986,22 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
 
   /* ================= AVALIAÇÕES (RF-055..056, DT-08) ================= */
 
+  /* [LGPD] Avaliações são públicas: exibe só primeiro nome + inicial do
+     sobrenome, em vez do nome completo do autor. */
+  function _nomeAutorPublico(nome) {
+    const partes = String(nome || '').trim().split(/\s+/).filter(Boolean);
+    if (!partes.length) return 'Cliente';
+    if (partes.length === 1) return partes[0].slice(0, 30);
+    return partes[0].slice(0, 30) + ' ' +
+      partes[partes.length - 1].charAt(0).toUpperCase() + '.';
+  }
+
   function reviewsDaLoja(shopId) {
     return DB._d().reviews
       .filter(r => r.barbershop_id == shopId)
       .sort((a, b) => b.created_at.localeCompare(a.created_at))
       .map(r => ({
-        id: r.id, client_name: r.client_name, rating: r.rating,
+        id: r.id, client_name: _nomeAutorPublico(r.client_name), rating: r.rating,
         comment: r.comment || '', created_at: r.created_at
       }));
   }
@@ -4218,6 +4367,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     if (plano.is_free) err(400, 'O plano Free não pode ser contratado.');
     if (plano.active === false) err(400, 'Este plano não está disponível para contratação no momento.');
 
+    const hoje = DB.hojeISO();
     const sub = db.subscriptions.find(s => s.barbershop_id === shop.id);
     if (sub && sub.trial_usado === false &&
         sub.trial_ends_at && sub.trial_ends_at < hoje) {
@@ -4227,7 +4377,6 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       sub.trial_usado = true;
       DB.salvar();
     }
-    const hoje = DB.hojeISO();
     const emTrial = sub && sub.status === 'trial' && sub.trial_ends_at >= hoje;
     const pago = sub && sub.status === 'ativa' && sub.current_period_end >= hoje;
 
@@ -4238,6 +4387,18 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     /* Troca dentro do trial mantém o prazo (DT-12); troca com plano pago
        apenas muda o plano já contratado, sem conceder período grátis. */
     if (emTrial || pago) {
+      /* [SEGURANÇA] Com assinatura paga vigente, trocar para um plano mais
+         caro sem cobrança permitia upgrade grátis (ex.: Autônomo → Salão
+         Pro). Upgrade exige contratar o novo plano e concluir o pagamento;
+         downgrade/plano de mesmo preço continua permitido. */
+      if (pago && !emTrial) {
+        const atual = db.plans.find(p => p.id == sub.plan_id);
+        const precoAtual = atual ? Number(atual.price_monthly || 0) : 0;
+        const precoNovo = Number(plano.price_monthly || 0);
+        if (precoNovo > precoAtual) {
+          err(402, 'Para mudar para um plano mais caro, contrate o novo plano e conclua o pagamento.');
+        }
+      }
       sub.plan_id = plano.id;
       sub.updated_at = agoraISO();
       DB.salvar();
@@ -4258,11 +4419,20 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
 
   /* ================= UPLOADS E GALERIA (RF-062..065, RNF-11) ================= */
 
+  /* [SEGURANÇA] Só aceita imagem raster em base64. Antes qualquer string
+     `data:image/...` passava — inclusive SVG (data:image/svg+xml) com script,
+     que poderia ser usado como vetor de XSS armazenado. Mesma regra do
+     helper urlImagemSegura() do frontend. */
+  const _IMG_DATA_RE = /^data:image\/(png|jpe?g|webp|gif);base64,[a-z0-9+/=\s]+$/i;
+  function _imgDataValida(u) {
+    return typeof u === 'string' && _IMG_DATA_RE.test(u);
+  }
+
   function definirLogo(dataUrl) {
     // [SEGURANÇA] Valida tamanho do dataUrl para evitar payloads gigantes
     if (!dataUrl || typeof dataUrl !== 'string') err(400, 'Imagem inválida.');
     if (dataUrl.length > 1024 * 1024) err(400, 'Imagem muito grande (máx. 1MB após processamento).');
-    if (!dataUrl.startsWith('data:image/')) err(400, 'Formato de imagem inválido.');
+    if (!_imgDataValida(dataUrl)) err(400, 'Formato de imagem inválido. Use JPEG, PNG, WebP ou GIF.');
     const { shop } = exigirDono();
     shop.logo_url = dataUrl;
     shop.updated_at = agoraISO();
@@ -4275,7 +4445,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     // [SEGURANÇA] Valida tamanho do dataUrl para evitar payloads gigantes
     if (!dataUrl || typeof dataUrl !== 'string') err(400, 'Imagem inválida.');
     if (dataUrl.length > 1024 * 1024) err(400, 'Imagem muito grande (máx. 1MB após processamento).');
-    if (!dataUrl.startsWith('data:image/')) err(400, 'Formato de imagem inválido.');
+    if (!_imgDataValida(dataUrl)) err(400, 'Formato de imagem inválido. Use JPEG, PNG, WebP ou GIF.');
     const { shop } = exigirDono();
     const db = DB._d();
     let galleryId = null;
@@ -4305,7 +4475,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     // [SEGURANÇA] Valida dataUrl para evitar payloads gigantes
     if (!Array.isArray(dataUrls) || !dataUrls.length) err(400, 'Imagens inválidas.');
     (Array.isArray(dataUrls) ? dataUrls : [dataUrls]).forEach((url, i) => {
-      if (typeof url !== 'string' || url.length > 1024 * 1024 || !url.startsWith('data:image/')) {
+      if (typeof url !== 'string' || url.length > 1024 * 1024 || !_imgDataValida(url)) {
         err(400, 'Imagem ' + (i + 1) + ' inválida ou muito grande.');
       }
     });
@@ -4575,7 +4745,7 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
       é a via padrão; sem ele (LGPD permite remover o e-mail da conta),
       aceitamos a senha OU os últimos 4 dígitos do telefone — senão a
       conta ficava sem caminho nenhum para se apagar. */
-  function gerarCodigoExclusao(dados) {
+  async function gerarCodigoExclusao(dados) {
     dados = dados || {};
     const user = sessao();
     const emailOk = !!(user.email && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(user.email)));
@@ -4594,17 +4764,19 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     }
 
     const db = DB._d();
-    const code = String(Math.floor(1000 + Math.random() * 9000));
+    const code = String(require('crypto').randomInt(1000, 10000));
     db._delete_codes = (db._delete_codes || []).filter(c => c.user_id !== user.id);
     db._delete_codes.push({ user_id: user.id, code: code, attempts: 0, expires_at: Date.now() + 300000 });
     DB.salvar();
 
     let enviado = false;
     if (emailOk) {
+      /* [SEGURANÇA] Aguarda o envio de verdade. Antes o código era devolvido
+         na resposta mesmo quando o e-mail era entregue, anulando a
+         confirmação por e-mail (o `enviado` só virava true depois). */
       try {
-        const p = Mailer.enviarCodigoExclusao(String(user.email), code);
-        if (p && typeof p.then === 'function') p.then(function () { enviado = true; }).catch(function () {});
-        else enviado = true;
+        await Mailer.enviarCodigoExclusao(String(user.email), code);
+        enviado = true;
       } catch (e) { console.error('[exclusao] e-mail indisponivel:', e && e.message); }
     }
 
@@ -5237,10 +5409,24 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
         created_at: user.created_at,
         consentimentos: user.consentimentos || []
       },
+      /* [SEGURANÇA/LGPD] Só exporta agendamentos da própria conta. Para
+         agendamentos sem user_id (lançados pelo painel), exige que o
+         cadastro de cliente vinculado seja desta conta E que o contato
+         bata com o telefone/e-mail da conta (mitiga vínculos legados
+         criados por upsertCliente por nome). */
       agendamentos: (d.appointments || []).filter(function(a) {
-        return a.user_id === user.id || (d.clients || []).some(function(c) {
-          return c.id === a.client_id && c.user_id === user.id;
+        if (a.user_id === user.id) return true;
+        if (a.user_id) return false;
+        var c = (d.clients || []).find(function(c) {
+          return c.id === a.client_id && c.barbershop_id === a.barbershop_id &&
+            c.user_id === user.id;
         });
+        if (!c) return false;
+        var telU = String(user.phone || '').replace(/\D/g, '');
+        var emU = String(user.email || '').toLowerCase().trim();
+        var telC = String(c.phone || '').replace(/\D/g, '');
+        var emC = String(c.email || '').toLowerCase().trim();
+        return !!((telU && telC === telU) || (emU && emC === emU));
       }),
       avaliacoes: (d.reviews || []).filter(function(r) {
         return r.user_id === user.id;
@@ -5283,21 +5469,52 @@ id: DB.proximoId(), barbershop_id: shopId, professional_id: profId,
     return { ok: true, consentimentos: user.consentimentos };
   }
 
+  /* [SEGURANÇA] Exclusão só para o e-mail da PRÓPRIA sessão + limite por
+     usuário (antes aceitava e-mail de terceiros e podia gerar tickets
+     indevidos / engenharia social sobre o super-admin). */
+  const _exclusaoRate = new Map();
+  const EXCLUSAO_RATE_MAX = 3;
+  const EXCLUSAO_RATE_WINDOW = 10 * 60 * 1000;
   function solicitarExclusao(dados) {
+    dados = dados || {};
+    var user = sessao();
+    var emailSessao = String(user.email || '').toLowerCase().trim();
+    if (!emailSessao) {
+      err(400, 'Sua conta não possui e-mail cadastrado. Atualize seu perfil antes de solicitar a exclusão.');
+    }
     var email = String(dados.email || '').toLowerCase().trim();
-    var motivo = String(dados.motivo || '').trim();
-    if (!email) err(400, 'E-mail obrigatório.');
+    if (email && email !== emailSessao) {
+      err(403, 'Você só pode solicitar a exclusão da própria conta.');
+    }
+    email = emailSessao;
+    var motivo = String(dados.motivo || '').trim().slice(0, 2000);
+    var agora = Date.now();
+    var rec = _exclusaoRate.get(user.id);
+    if (rec && agora < rec.reset && rec.count >= EXCLUSAO_RATE_MAX) {
+      err(429, 'Muitas solicitações. Tente novamente em alguns minutos.');
+    }
+    if (!rec || agora >= rec.reset) {
+      _exclusaoRate.set(user.id, { count: 1, reset: agora + EXCLUSAO_RATE_WINDOW });
+    } else {
+      rec.count++;
+    }
+    if (_exclusaoRate.size > 2000) {
+      for (var par of _exclusaoRate) {
+        if (agora >= par[1].reset) _exclusaoRate.delete(par[0]);
+      }
+    }
     var d = DB._d();
     d.tickets = d.tickets || [];
     d.tickets.push({
       id: DB.proximoId(),
       tipo: 'exclusao_lgpd',
+      user_id: user.id,
       email: email,
       motivo: motivo,
       status: 'aberto',
       created_at: new Date().toISOString()
     });
-    DB.salvar();
+    DB.salvar('tickets');
     return { ok: true, message: 'Solicitação registrada. Responderemos em até 15 dias úteis.' };
   }
 
@@ -5309,20 +5526,29 @@ const _lgpdRate = new Map();
 const LGPD_RATE_MAX = 5;
 const LGPD_RATE_WINDOW = 60000;
 
+/* IP real da requisição (via AsyncLocalStorage preenchido pelo server.js).
+   Antes lia window.__CC_REQUEST_IP, que nunca era definido — o fallback
+   '0.0.0.0' fazia TODOS os usuários dividirem a mesma cota de 5/min. */
+function _ipDaRequisicaoApi() {
+  try {
+    const ctx = HttpCtx && typeof HttpCtx.obter === 'function' ? HttpCtx.obter() : null;
+    if (ctx && typeof ctx.ip === 'string' && ctx.ip) return ctx.ip;
+  } catch (e) { /* contexto indisponível */ }
+  if (typeof window !== 'undefined' && typeof window.__CC_REQUEST_IP === 'string' && window.__CC_REQUEST_IP) {
+    return window.__CC_REQUEST_IP;
+  }
+  return '0.0.0.0';
+}
+
 function enviarSolicitacaoLGPD(dados) {
-    const reqIp = (typeof window.__CC_REQUEST_IP === 'string') ? window.__CC_REQUEST_IP : '0.0.0.0';
-    const now = Date.now();
-    const rec = _lgpdRate.get(reqIp);
-    if (rec && now < rec.reset && rec.count >= LGPD_RATE_MAX) {
-      err(429, 'Muitas solicitações. Tente novamente em ' + Math.ceil((rec.reset - now) / 1000) + 's.');
-    }
-    if (!rec || now >= rec.reset) _lgpdRate.set(reqIp, { count: 1, reset: now + LGPD_RATE_WINDOW });
-    else rec.count++;
+    dados = dados || {};
     var nome = String(dados.nome || '').trim();
     var email = String(dados.email || '').trim().toLowerCase();
     var tipo = String(dados.tipo || '').trim();
     var telefone = String(dados.telefone || '').replace(/\D/g, '');
     var descricao = String(dados.descricao || '').trim();
+    /* Valida ANTES de consumir a cota: requisição inválida não gasta o
+       limite de um IP compartilhado. */
     if (!nome || !email || !tipo || !descricao) err(400, 'Todos os campos obrigatórios devem ser preenchidos.');
     if (nome.length > 120) err(400, 'Nome muito longo (máximo 120 caracteres).');
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) err(400, 'E-mail inválido.');
@@ -5330,7 +5556,20 @@ function enviarSolicitacaoLGPD(dados) {
       err(400, 'Telefone inválido: use de 10 a 13 dígitos.');
     }
     if (descricao.length > 2000) err(400, 'Descrição muito longa (máximo 2000 caracteres).');
-    var protocolo = 'LGPD-' + Date.now().toString(36).toUpperCase() + '-' + Math.random().toString(36).substr(2,4).toUpperCase();
+    const reqIp = _ipDaRequisicaoApi();
+    const now = Date.now();
+    const rec = _lgpdRate.get(reqIp);
+    if (rec && now < rec.reset && rec.count >= LGPD_RATE_MAX) {
+      err(429, 'Muitas solicitações. Tente novamente em ' + Math.ceil((rec.reset - now) / 1000) + 's.');
+    }
+    if (!rec || now >= rec.reset) _lgpdRate.set(reqIp, { count: 1, reset: now + LGPD_RATE_WINDOW });
+    else rec.count++;
+    if (_lgpdRate.size > 2000) {
+      for (const [k, r] of _lgpdRate) {
+        if (now >= r.reset) _lgpdRate.delete(k);
+      }
+    }
+    var protocolo = 'LGPD-' + Date.now().toString(36).toUpperCase() + '-' + require('crypto').randomBytes(3).toString('hex').toUpperCase();
     var d = DB._d();
     d.tickets = d.tickets || [];
     d.tickets.push({
@@ -6092,7 +6331,7 @@ function enviarSolicitacaoLGPD(dados) {
     servicosDaLoja, criarServico, atualizarServico, excluirServico, servicosPublicos,
 
     // profissionais
-    profissionaisDaLoja, criarProfissional, atualizarProfissional,
+    profissionaisDaLoja, profissionaisDaLojaAdmin, criarProfissional, atualizarProfissional,
     desativarProfissional, precoEfetivo,
 
     // dependentes / funcionários

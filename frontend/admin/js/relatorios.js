@@ -381,7 +381,7 @@ document.addEventListener('DOMContentLoaded', () => {
       const pct = Math.round((p.total / maxTotal) * 100);
       const top = maisUsado && p.plan_id === maisUsado.plan_id && p.total > 0;
       return '<tr class="' + (top ? 'plan-top' : '') + '">' +
-        '<td>' + (p.name || '—') + (top ? ' <span class="plan-badge">mais usado</span>' : '') + '</td>' +
+        '<td>' + esc(p.name || '—') + (top ? ' <span class="plan-badge">mais usado</span>' : '') + '</td>' +
         '<td>' + nossoDolar(p.price_monthly) + '</td>' +
         '<td>' + p.ativas + '</td>' +
         '<td>' + p.trial + '</td>' +

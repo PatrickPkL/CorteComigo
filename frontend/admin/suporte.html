@@ -200,7 +200,7 @@
     <div class="card-row cols-2">
       <div class="card">
         <h3 class="section-title">Enviar mensagem</h3>
-        <form id="form-suporte">
+        <form method="post" id="form-suporte">
           <div class="field">
             <label for="sup-assunto">Assunto</label>
             <select id="sup-assunto">
@@ -299,7 +299,7 @@
 
           <p id="reb-prazo" style="color:var(--text-muted);font-size:13px;margin:0 0 16px;"></p>
 
-          <form id="form-reembolso" novalidate>
+          <form method="post" id="form-reembolso" novalidate>
             <div class="field">
               <label for="reb-pix">Chave Pix temporária / aleatória (EVP)</label>
               <input type="text" id="reb-pix" class="reb-chave" autocomplete="off" spellcheck="false"

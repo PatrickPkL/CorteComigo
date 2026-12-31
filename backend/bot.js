@@ -478,8 +478,8 @@ function _extrairJSON(txt) {
 
 function _consultarGemini(system, user) {
   if (!geminiDisponivel()) return Promise.resolve(null);
-  const url = GEMINI_BASE + '/models/' + encodeURIComponent(geminiModelo()) +
-    ':generateContent?key=' + encodeURIComponent(geminiChave());
+  /* chave vai no header (não na query string) para não vazar em logs de proxy/URL */
+  const url = GEMINI_BASE + '/models/' + encodeURIComponent(geminiModelo()) + ':generateContent';
   const corpo = {
     systemInstruction: { parts: [{ text: system }] },
     contents: [{ role: 'user', parts: [{ text: user }] }],
@@ -494,7 +494,7 @@ function _consultarGemini(system, user) {
   if (t.unref) t.unref();
   return fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': geminiChave() },
     body: JSON.stringify(corpo),
     signal: ctrl.signal
   })
@@ -1260,9 +1260,17 @@ async function chatEnviar(dados) {
   if (!mensagem) {
     throw { status: 400, error: 'Escreva sua mensagem para conversar.' };
   }
+  if (mensagem.length > 4000) {
+    throw { status: 400, error: 'Mensagem muito longa (máximo 4000 caracteres).' };
+  }
 
   let thread = _chats.threads[threadId];
-  if (!thread || thread.lojaId !== lojaId) {
+  /* [SEGURANÇA] Um threadId existente não pode ser sequestrado/apagado
+     informando outro lojaId: rejeita em vez de sobrescrever a conversa. */
+  if (thread && thread.lojaId !== lojaId) {
+    throw { status: 409, error: 'Sessão do chat não corresponde a este salão.' };
+  }
+  if (!thread) {
     thread = {
       id: threadId,
       lojaId,

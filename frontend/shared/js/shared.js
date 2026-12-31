@@ -176,11 +176,30 @@ function montarTema() {
 
 /* ---------------- HELPERS ---------------- */
 
-/* Escapa texto para uso seguro em innerHTML (dados vêm do localStorage) */
+/* Escapa texto para uso seguro em HTML: conteúdo e também dentro de
+   atributos entre aspas (o innerHTML do div não escapa " nem '). */
 function esc(s) {
-  const d = document.createElement('div');
-  d.textContent = s === null || s === undefined ? '' : String(s);
-  return d.innerHTML;
+  return String(s === null || s === undefined ? '' : s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+/* Valida/normaliza URL de imagem para uso em style/attr: só data:image
+   raster em base64, http(s) ou caminho relativo da raiz. Codifica os
+   caracteres que fechariam url("...") no CSS (aspas, parênteses, barra). */
+function urlImagemSegura(u) {
+  const s = String(u === null || u === undefined ? '' : u).trim();
+  if (!s) return '';
+  if (/^data:image\/(png|jpe?g|webp|gif);base64,[a-z0-9+/=\s]+$/i.test(s)) return s;
+  if (/^https?:\/\//i.test(s) || /^\/(?!\/)/.test(s)) {
+    return encodeURI(s).replace(/[()'"\\]/g, function (c) {
+      return '%' + c.charCodeAt(0).toString(16).toUpperCase();
+    });
+  }
+  return '';
 }
 
 function getParam(name) {

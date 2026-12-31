@@ -113,7 +113,7 @@
         </div>
       </div>
 
-      <form id="form-agendar-cliente" novalidate>
+      <form method="post" id="form-agendar-cliente" novalidate>
         <!-- Step 1: Serviço (already chosen, just show summary) -->
         <div class="booking-step active" data-step="1" role="step" aria-labelledby="step1-title">
           <h4 id="step1-title" class="step-title">Serviço selecionado</h4>
@@ -197,7 +197,7 @@
       <p style="color:var(--text-muted); font-size:13.5px; margin-bottom:14px;">
         Sua denúncia é enviada com sigilo para análise. Não compartilhamos seus dados com o perfil denunciado.
       </p>
-      <form id="form-denunciar">
+      <form method="post" id="form-denunciar">
         <div class="field">
           <label for="den-target">Quem você quer denunciar?</label>
           <select id="den-target" name="target_type" required></select>

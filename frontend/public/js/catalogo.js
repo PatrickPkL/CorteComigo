@@ -47,8 +47,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   }
 
   function cardLoja(l) {
-    const capa = l.logo_url || l.cover_url;
-    const capaStyle = capa ? ' style="background:#000 url("' + esc(capa) + '") center/cover no-repeat;"' : '';
+    const capa = urlImagemSegura(l.logo_url || l.cover_url);
+    const capaStyle = capa ? ' style="background:#000 url(&quot;' + esc(capa) + '&quot;) center/cover no-repeat;"' : '';
     const tags = (l.tags || []).map(t => '<span class="tag">' + esc(t) + '</span>').join('');
     const match = l.type === 'service' && l.matched_service
       ? '<div class="salon-match">Serviço: <strong>' + esc(l.matched_service.name) + '</strong></div>'
@@ -61,7 +61,7 @@ document.addEventListener('DOMContentLoaded', async () => {
       l.total_agendamentos ? intAbreviado(l.total_agendamentos) + ' agendamentos' : ''
     ].filter(Boolean).join(' · ');
 
-    return '<a href="/salao?id=' + l.id + '" class="salon-card">' +
+    return '<a href="/salao?id=' + encodeURIComponent(l.id) + '" class="salon-card">' +
       '<div class="salon-card-cover"' + capaStyle + '></div>' +
       '<div class="salon-card-body">' +
         '<div class="salon-name">' + esc(l.name) + '</div>' +

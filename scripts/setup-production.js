@@ -174,6 +174,9 @@ DB_ENCRYPT_KEY=${encryptKey}
 # CC_CRYPT_INSECURE_PLAINTEXT=1  # NUNCA em produção!
 
 # === Server ===
+NODE_ENV=production
+# Simulação de pagamento demo nunca em produção
+CC_PAGAMENTO_SIMULADO=0
 PORT=3000
 `;
 

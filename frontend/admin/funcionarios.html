@@ -125,7 +125,7 @@
 
     <div class="card" style="margin-bottom:16px;">
       <h3 class="section-title">Criar acesso de funcionário</h3>
-      <form id="form-criar-funcionario" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;">
+      <form method="post" id="form-criar-funcionario" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;">
         <div class="field" style="margin:0;">
           <label for="fun-nome">Nome completo</label>
           <input type="text" id="fun-nome" placeholder="Nome do funcionário" required autocomplete="off">
@@ -136,7 +136,7 @@
         </div>
         <div class="field" style="margin:0;">
           <label for="fun-senha">Senha</label>
-          <input type="text" id="fun-senha" placeholder="Ao menos 6 caracteres" required minlength="6" autocomplete="off">
+          <input type="password" id="fun-senha" placeholder="Ao menos 6 caracteres" required minlength="6" autocomplete="new-password">
         </div>
         <div style="display:flex;align-items:flex-end;padding-top:6px;">
           <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center;">Criar acesso</button>

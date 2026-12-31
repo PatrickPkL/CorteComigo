@@ -134,11 +134,12 @@ document.addEventListener('DOMContentLoaded', async () => {
     track.innerHTML = slides.map(f => {
       /* &quot; e obrigatorio: aspas cruas aqui fechariam o atributo style
          no meio da URL e a foto ficaria preta */
-      const estilo = f.url
-        ? 'background:#000 url(&quot;' + f.url + '&quot;) center/cover no-repeat;'
+      const urlFoto = urlImagemSegura(f.url);
+      const estilo = urlFoto
+        ? 'background:#000 url(&quot;' + esc(urlFoto) + '&quot;) center/cover no-repeat;'
         : 'background:linear-gradient(135deg,#2c2f36,#4a3f35);';
       return '<div class="gallery-slide"><div class="gallery-photo" style="' + estilo + '"><span>' +
-        esc(f.url ? '' : loja.name) + '</span></div></div>';
+        esc(urlFoto ? '' : loja.name) + '</span></div></div>';
     }).join('');
 
     let slide = 0;
@@ -189,7 +190,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         : '';
       return '<div class="prof-card-public">' +
         '<div class="prof-avatar"' +
-          (p.color ? ' style="background:' + esc(p.color) + '22;color:' + esc(p.color) + ';border-color:' + esc(p.color) + '66;"' : '') + '>' +
+          ((p.color && /^#[0-9a-fA-F]{3,8}$/.test(p.color)) ? ' style="background:' + p.color + '22;color:' + p.color + ';border-color:' + p.color + '66;"' : '') + '>' +
           esc(DB.iniciais(p.name)) + '</div>' +
         '<div>' +
           '<div class="prof-name">' + esc(p.name) + '</div>' +

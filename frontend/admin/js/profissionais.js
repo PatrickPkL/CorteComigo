@@ -49,7 +49,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function render() {
     let profs;
-    try { profs = API.profissionaisDaLoja(loja.id, false); } catch (e) {
+    try { profs = API.profissionaisDaLojaAdmin(loja.id, false); } catch (e) {
       showToast(msgErro(e), 'error');
       return;
     }
@@ -58,7 +58,7 @@ document.addEventListener('DOMContentLoaded', () => {
       '<div class="card" data-id="' + esc(p.id) + '"' + (p.is_active ? '' : ' style="opacity:.55;"') + '>' +
         '<div class="prof-card-top">' +
           '<div class="user-avatar user-avatar-lg"' +
-            (p.color ? ' style="background:' + esc(p.color) + '22;color:' + esc(p.color) + ';border-color:' + esc(p.color) + '66;"' : '') + '>' +
+            ((p.color && /^#[0-9a-fA-F]{3,8}$/.test(p.color)) ? ' style="background:' + p.color + '22;color:' + p.color + ';border-color:' + p.color + '66;"' : '') + '>' +
             esc(DB.iniciais(p.name)) + '</div>' +
           '<div>' +
             '<div class="prof-card-nome">' + esc(p.name) +
@@ -109,7 +109,7 @@ document.addEventListener('DOMContentLoaded', () => {
       let prof = null;
       let linha = {};
       try {
-        prof = API.profissionaisDaLoja(loja.id, false)
+        prof = API.profissionaisDaLojaAdmin(loja.id, false)
           .find(p => String(p.id) === editBtn.dataset.id);
         linha = prof ? (API.horariosDaLoja(loja.id)
           .find(w => w.professional_id === prof.id && w.day_of_week === 1) || {}) : {};

@@ -85,7 +85,22 @@ exports.seed = async function (knex) {
      o RBAC e o barbeiro a aba de agendamentos da equipe.
      Contas reais nunca sÃ£o apagadas pelo seed â€” na gravaÃ§Ã£o removemos
      apenas os ids fixes 7001/7002/7003. */
-  const criarDemo = process.env.NODE_ENV !== 'production' || process.env.CC_DEMO_USERS === '1';
+  /* [SEGURANÇA] Nunca cria contas demo (com senha pública conhecida) em
+     ambiente de produção, mesmo que NODE_ENV tenha sido esquecido: também
+     considera APP_URL https público e DATABASE_URL remoto. Em dev local o
+     comportamento antigo continua (CC_DEMO_USERS=0 desliga). */
+  let _prodSeed = String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+  const _ehHostPublico = h => !!h && h !== 'localhost' && h !== '127.0.0.1' &&
+    h !== '0.0.0.0' && h !== '::1' && !/\.local$/.test(h);
+  try {
+    const _u = new URL(String(process.env.APP_URL || '').trim());
+    if (/^https:$/i.test(_u.protocol) && _ehHostPublico(_u.hostname.toLowerCase())) _prodSeed = true;
+  } catch (e) { /* sem APP_URL válida */ }
+  try {
+    const _u = new URL(String(process.env.DATABASE_URL || '').trim());
+    if (/^postgres(ql)?:$/i.test(_u.protocol) && _ehHostPublico(_u.hostname.toLowerCase())) _prodSeed = true;
+  } catch (e) { /* sem DATABASE_URL válida */ }
+  const criarDemo = !_prodSeed && process.env.CC_DEMO_USERS !== '0';
   const EMAIL_DONO_DEMO = (process.env.GMAIL_USER || '').trim() || 'dono.demo@cortecomigo';
 
   const users = [];

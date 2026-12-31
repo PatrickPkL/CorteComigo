@@ -103,7 +103,7 @@
     <div class="card-row cols-2">
       <div class="card">
         <h3 class="section-title">Dados pessoais</h3>
-        <form id="form-perfil-dados">
+        <form method="post" id="form-perfil-dados">
           <div class="field">
             <label for="pf-input-nome">Nome completo</label>
             <input type="text" id="pf-input-nome" name="nome">
@@ -122,7 +122,7 @@
 
       <div class="card">
         <h3 class="section-title">Preferências</h3>
-        <form id="form-perfil-preferencias">
+        <form method="post" id="form-perfil-preferencias">
           <div class="field">
             <label for="pf-notif-email">Notificações por e-mail</label>
             <select id="pf-notif-email" name="notif_email">
@@ -221,7 +221,7 @@
   <div id="modal-avaliacao" style="display:none;">
     <div class="card" style="width:400px;">
       <h3 class="section-title">Avaliar atendimento</h3>
-      <form id="form-avaliacao">
+      <form method="post" id="form-avaliacao">
         <div class="field">
           <label>Nota</label>
           <div class="star-rating" id="star-rating">
@@ -249,7 +249,7 @@
   <div id="modal-reagendar" style="display:none;">
     <div class="card" style="width:400px;">
       <h3 class="section-title">Alterar horário</h3>
-      <form id="form-reagendar">
+      <form method="post" id="form-reagendar">
         <div class="field">
           <label for="reagendar-data">Nova data</label>
           <input type="date" id="reagendar-data" required>

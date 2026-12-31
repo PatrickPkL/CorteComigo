@@ -108,14 +108,14 @@
   <div class="sa-login-brand">Corte<span>Comigo</span></div>
   <p class="sa-login-subtitle">Painel do Super Admin</p>
 
-  <form id="sa-login-form">
+  <form method="post" id="sa-login-form">
     <div class="sa-form-group">
       <label for="sa-email">E-mail</label>
       <input type="email" id="sa-email" placeholder="admin@cortecomigo.com" required>
     </div>
     <div class="sa-form-group">
       <label for="sa-senha">Senha</label>
-      <input type="password" id="sa-senha" placeholder="Sua senha" required>
+      <input type="password" id="sa-senha" placeholder="Sua senha" autocomplete="current-password" required>
     </div>
     <button type="submit" class="sa-btn-entrar" id="sa-btn-entrar">Entrar</button>
     <div class="sa-error-msg" id="sa-error-msg"></div>

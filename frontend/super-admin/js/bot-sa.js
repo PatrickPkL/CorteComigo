@@ -183,6 +183,9 @@ document.addEventListener('DOMContentLoaded', function () {
   function iframePreview(html) {
     var frame = document.createElement('iframe');
     frame.srcdoc = html || '';
+    /* preview de e-mail é conteúdo não confiável: sem scripts e sem mesmo origem */
+    frame.setAttribute('sandbox', '');
+    frame.setAttribute('referrerpolicy', 'no-referrer');
     frame.style.cssText = 'width:100%;height:400px;border:1px solid #333;border-radius:8px;background:#ffffff;margin-top:6px;';
     frame.setAttribute('loading', 'lazy');
     return frame;

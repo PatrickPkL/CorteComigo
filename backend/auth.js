@@ -18,6 +18,33 @@ window.Auth = (function () {
   var Supabase = null;
   try { Supabase = require('./supabase'); } catch (e) { Supabase = null; }
 
+  /* PRNG criptográfico (CSPRNG) para códigos OTP, Código Único e slugs.
+     Math.random() é previsível (xorshift128+) e não pode gerar segredos. */
+  var _cryptoSeguro = require('crypto');
+  function _codigoOtp() {
+    return String(_cryptoSeguro.randomInt(100000, 1000000));
+  }
+  function _sufixoAleatorio3() {
+    return String(_cryptoSeguro.randomInt(100, 1000));
+  }
+  /* Comparação em tempo constante para códigos/OTP (evita side-channel de tempo). */
+  function _codigosIguais(a, b) {
+    var x = Buffer.from(String(a === null || a === undefined ? '' : a), 'utf8');
+    var y = Buffer.from(String(b === null || b === undefined ? '' : b), 'utf8');
+    if (x.length !== y.length) return false;
+    return _cryptoSeguro.timingSafeEqual(x, y);
+  }
+  /* Mascara e-mail/telefone em logs (evita PII em log de produção). */
+  function _mascararIdent(s) {
+    s = String(s || '');
+    if (s.indexOf('@') > 0) {
+      var p = s.split('@');
+      return p[0].slice(0, 1) + '***@' + p[1];
+    }
+    var d = s.replace(/\D/g, '');
+    return d.length >= 4 ? '***' + d.slice(-4) : '***';
+  }
+
   /* Contexto HTTP por requisição (AsyncLocalStorage). Mantém o fallback
      para as globais antigas, usadas por scripts/testes fora do servidor. */
   var HttpCtx = null;
@@ -110,11 +137,11 @@ function usuarioComSenhaPorIdentidade(db, ident) {
 
   function slugUnico(nome) {
     const base = slugify(nome);
-    if (!base) return 'salao-' + Math.floor(Math.random() * 900 + 100);
+    if (!base) return 'salao-' + _sufixoAleatorio3();
     const db = DB._d();
     if (!db.barbershops.some(b => b.slug === base)) return base;
     for (let i = 0; i < 50; i++) {
-      const cand = base + '-' + Math.floor(Math.random() * 900 + 100);
+      const cand = base + '-' + _sufixoAleatorio3();
       if (!db.barbershops.some(b => b.slug === cand)) return cand;
     }
     throw { status: 500, error: 'Não foi possível gerar um identificador único para o salão.' };
@@ -129,7 +156,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     for (let i = 0; i < 30; i++) {
       let c = '';
       for (let j = 0; j < 8; j++) {
-        c += ALCARISO.charAt(Math.floor(Math.random() * ALCARISO.length));
+        c += ALCARISO.charAt(_cryptoSeguro.randomInt(0, ALCARISO.length));
       }
       if (!db.barbershops.some(b => b.codigo_unico === c)) return c;
     }
@@ -174,9 +201,21 @@ function usuarioComSenhaPorIdentidade(db, ident) {
 
   function registrarFalhaLogin(ident) {
     const agora = Date.now();
-    const rec = _loginFalhas.get(ident) || { conta: 0, bloqueioAte: 0 };
-    if (agora > rec.bloqueioAte) { rec.conta = 0; rec.bloqueioAte = 0; }
+    /* [SEGURANÇA] limpa entradas antigas para o mapa não crescer sem
+       limite com identidades aleatórias (memória). */
+    if (_loginFalhas.size > 5000) {
+      for (const [k, r] of _loginFalhas) {
+        if ((!r.bloqueioAte || r.bloqueioAte <= agora) &&
+            agora - (r.ultimaEm || 0) > 30 * 60 * 1000) _loginFalhas.delete(k);
+      }
+    }
+    const rec = _loginFalhas.get(ident) || { conta: 0, bloqueioAte: 0, ultimaEm: 0 };
+    /* [SEGURANÇA] Só zera o contador quando havia um bloqueio EXPIRADO.
+       Antes `agora > rec.bloqueioAte` também valia com bloqueioAte=0, então
+       o contador voltava a 1 a cada falha e o bloqueio nunca era atingido. */
+    if (rec.bloqueioAte && agora >= rec.bloqueioAte) { rec.conta = 0; rec.bloqueioAte = 0; }
     rec.conta++;
+    rec.ultimaEm = agora;
     if (rec.conta >= LOGIN_MAX_TENTATIVAS) {
       rec.bloqueioAte = agora + LOGIN_BLOQUEIO_MS;
     }
@@ -405,7 +444,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     // RF-002: novo pedido substitui o código anterior da mesma identidade
     db.sms_codes = db.sms_codes.filter(c => c.ident !== ident);
 
-    const code = String(Math.floor(100000 + Math.random() * 900000));
+    const code = _codigoOtp();
     const registro = {
       id: DB.proximoId(),
       ident,
@@ -437,7 +476,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     };
     db.sms_codes.push(registro);
     DB.salvar('sms_codes');
-    console.info('[Auth] Código de verificação gerado para ' + ident + '.');
+    console.info('[Auth] Código de verificação gerado para ' + _mascararIdent(ident) + '.');
 
     MailQueue.enviar('codigoVerificacao', { email: emailCodigo, code: code }, function() {
       return Mailer.enviarCodigoVerificacao(emailCodigo, code);
@@ -540,7 +579,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
 
     /* novo pedido substitui o código anterior da mesma identidade */
     db.sms_codes = (db.sms_codes || []).filter(c => c.ident !== ident);
-    const code = String(Math.floor(100000 + Math.random() * 900000));
+    const code = _codigoOtp();
     db.sms_codes.push({
       id: DB.proximoId(),
       ident,
@@ -554,7 +593,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       created_at: new Date(agora).toISOString()
     });
     DB.salvar('sms_codes');
-    console.info('[Auth] Código de recuperação gerado para ' + ident + '.');
+    console.info('[Auth] Código de recuperação gerado para ' + _mascararIdent(ident) + '.');
 
     MailQueue.enviar('codigoRecuperacao', { email: ident, code: code, nome: usuario.name }, function() {
       return Mailer.enviarCodigoRecuperacao(ident, code, usuario.name);
@@ -592,7 +631,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       throw { status: 400, error: 'Código expirado. Solicite um novo código.' };
     }
     if (code.length !== 6) throw { status: 400, error: 'Informe o código de 6 dígitos.' };
-    if (reg.code !== code) {
+    if (!_codigosIguais(reg.code, code)) {
       reg.attempts += 1;
       DB.salvar('sms_codes');
       registrarFalhaLogin(ident);
@@ -792,7 +831,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
    * Solicitar redefinição de senha — exige e-mail + senha atual.
    * Se credenciais válidas, envia link mágico por e-mail.
    */
-  function solicitarRedefinicaoSenha(email, senhaAtual) {
+  async function solicitarRedefinicaoSenha(email, senhaAtual) {
     const db = DB._d();
     const ident = normalizarIdentidade(email);
     if (!ehEmail(ident) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(ident)) {
@@ -802,22 +841,28 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       throw { status: 400, error: 'Informe sua senha atual para prosseguir.' };
     }
 
+    /* [SEGURANÇA] Era um oráculo de senha sem limite: verificava a senha
+       sem contar falhas. Reutiliza o mesmo bloqueio progressivo do login. */
+    const bloqueio = verificarBloqueioLogin(ident);
+    if (bloqueio) {
+      throw { status: 429, error: 'Muitas tentativas. Aguarde ' + bloqueio.minutos + ' min para tentar novamente.' };
+    }
+
     const usuario = usuarioPorIdentidade(db, ident);
-    if (!usuario) {
-      // anti-enumeração: mesmo erro genérico
+    /* anti-enumeração: mesma resposta para inexistente/sem senha/senha errada */
+    if (!usuario || !usuario.password_hash) {
+      registrarFalhaLogin(ident);
       throw { status: 401, error: 'E-mail ou senha incorretos.' };
     }
-    if (!usuario.password_hash) {
-      throw { status: 400, error: 'Esta conta não possui senha definida. Use a recuperação de acesso.' };
-    }
     if (!verificarSenha(senhaAtual, usuario.password_hash)) {
+      registrarFalhaLogin(ident);
       throw { status: 401, error: 'E-mail ou senha incorretos.' };
     }
 
     const agora = Date.now();
     /* limpa tokens anteriores e cria novo para redefinição */
     db.reset_tokens = (db.reset_tokens || []).filter(t => t.user_id !== usuario.id);
-    const token = require('crypto').randomBytes(32).toString('hex');
+    const token = _cryptoSeguro.randomBytes(32).toString('hex');
     const expira = new Date(agora + 60 * 60 * 1000); // 1 hora
     db.reset_tokens.push({
       id: DB.proximoId(),
@@ -832,14 +877,17 @@ function usuarioComSenhaPorIdentidade(db, ident) {
 
     let enviado = false;
     try {
-      const p = Mailer.enviarRedefinicaoSenha(ident, token, usuario.name);
-      if (p && typeof p.then === 'function') p.then(function () { enviado = true; }).catch(function (e) { console.error('[auth][reset] falha:', e); });
-      else enviado = true;
-    } catch (e) { console.error('[auth][reset] indisponivel:', e); }
+      await Mailer.enviarRedefinicaoSenha(ident, token, usuario.name);
+      enviado = true;
+    } catch (e) { console.error('[auth][reset] indisponivel:', e && (e.message || e)); }
 
     if (!enviado) {
+      /* não deixa token válido para um e-mail que não foi entregue */
+      db.reset_tokens = (db.reset_tokens || []).filter(t => t.token !== token);
+      DB.salvar('reset_tokens');
       return { ok: true, enviado: false, aviso: 'Não foi possível enviar o e-mail (SMTP não configurado).' };
     }
+    limparFalhasLogin(ident);
     return { ok: true, enviado: true };
   }
 
@@ -920,7 +968,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       throw { status: 400, error: 'Código expirado. Solicite um novo código.' };
     }
     if (code.length !== 6) throw { status: 400, error: 'Informe o código de 6 dígitos.' };
-    if (reg.code !== code) {
+    if (!_codigosIguais(reg.code, code)) {
       reg.attempts += 1;
       DB.salvar('sms_codes');
       registrarFalhaLogin(ident);
@@ -1046,40 +1094,50 @@ function usuarioComSenhaPorIdentidade(db, ident) {
      ============================================================ */
 
   const GOOGLE_CERTS_URL = 'https://www.googleapis.com/oauth2/v3/certs';
+  const GOOGLE_MAX_TOKEN_LEN = 8192;
+  const GOOGLE_CERTS_TTL_MS = 60 * 60 * 1000;
   let _googleCerts = null;
   let _googleCertsTs = 0;
+  let _googleCertsPromise = null;
 
-  async function buscarGoogleCerts(forcar) {
+  /* [SEGURANÇA] Busca as chaves públicas do Google com timeout, valida o
+     formato, limita o cache a 1h e deduplica chamadas concorrentes. Antes
+     um GET sem timeout podia pendurar a requisição indefinidamente. */
+  function buscarGoogleCerts(forcar) {
     const agora = Date.now();
-    if (!forcar && _googleCerts && agora - _googleCertsTs < 24 * 60 * 60 * 1000) return _googleCerts;
+    if (!forcar && _googleCerts && agora - _googleCertsTs < GOOGLE_CERTS_TTL_MS) {
+      return Promise.resolve(_googleCerts);
+    }
+    if (_googleCertsPromise) return _googleCertsPromise;
     const https = require('https');
-    let corpo;
-    try {
-      corpo = await new Promise((res, rej) => {
-        https.get(GOOGLE_CERTS_URL, r => {
-          let d = '';
-          r.on('data', c => d += c);
-          r.on('end', () => {
-            if (r.statusCode !== 200) {
-              rej(new Error('HTTP ' + r.statusCode + ' ao buscar chaves do Google'));
-              return;
+    _googleCertsPromise = new Promise((res, rej) => {
+      const req = https.get(GOOGLE_CERTS_URL, r => {
+        if (r.statusCode !== 200) {
+          r.resume();
+          return rej(new Error('Google certs HTTP ' + r.statusCode));
+        }
+        let d = '';
+        r.setEncoding('utf8');
+        r.on('data', c => {
+          d += c;
+          if (d.length > 512 * 1024) req.destroy(new Error('Google certs muito grande'));
+        });
+        r.on('end', () => {
+          try {
+            const json = JSON.parse(d);
+            if (!json || !Array.isArray(json.keys) || !json.keys.length) {
+              return rej(new Error('Google certs inválido'));
             }
-            res(d);
-          });
-        }).on('error', rej);
+            _googleCerts = json.keys;
+            _googleCertsTs = Date.now();
+            res(_googleCerts);
+          } catch (e) { rej(e); }
+        });
       });
-    } catch (e) {
-      console.error('[auth] falha ao buscar chaves do Google:', e && (e.message || e));
-      throw { status: 503, error: 'Não foi possível obter as chaves do Google agora.' };
-    }
-    let json;
-    try { json = JSON.parse(corpo); } catch (e) { json = null; }
-    if (!json || !Array.isArray(json.keys) || !json.keys.length) {
-      throw { status: 503, error: 'Resposta inválida ao obter as chaves do Google.' };
-    }
-    _googleCerts = json.keys;
-    _googleCertsTs = agora;
-    return _googleCerts;
+      req.setTimeout(10000, () => req.destroy(new Error('Google certs timeout')));
+      req.on('error', rej);
+    }).finally(() => { _googleCertsPromise = null; });
+    return _googleCertsPromise;
   }
 
   function b64urlDecode(str) {
@@ -1089,7 +1147,10 @@ function usuarioComSenhaPorIdentidade(db, ident) {
   }
 
   async function validarGoogleIdToken(idToken, clientId) {
-    const partes = String(idToken || '').split('.');
+    if (typeof idToken !== 'string' || idToken.length > GOOGLE_MAX_TOKEN_LEN) {
+      throw { status: 400, error: 'ID Token do Google inválido.' };
+    }
+    const partes = idToken.split('.');
     if (partes.length !== 3) throw { status: 400, error: 'ID Token do Google inválido.' };
 
     let header, payload;
@@ -1099,84 +1160,96 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     } catch (e) {
       throw { status: 400, error: 'ID Token do Google inválido.' };
     }
+    if (!header || typeof header !== 'object' || !payload || typeof payload !== 'object') {
+      throw { status: 400, error: 'ID Token do Google inválido.' };
+    }
     const assinatura = b64urlDecode(partes[2]);
 
+    /* [SEGURANÇA] Nunca aceitar alg none/HS*; só RS256 com kid presente. */
     if (header.alg !== 'RS256') throw { status: 400, error: 'Algoritmo do token não suportado.' };
+    if (typeof header.kid !== 'string' || !header.kid) {
+      throw { status: 401, error: 'Token do Google sem chave (kid).' };
+    }
     if (payload.iss !== 'https://accounts.google.com' && payload.iss !== 'accounts.google.com') {
       throw { status: 401, error: 'Emissor do token inválido.' };
     }
-    if (payload.aud !== clientId) throw { status: 401, error: 'Cliente não autorizado pelo Google.' };
-    if (payload.exp && payload.exp * 1000 < Date.now()) throw { status: 401, error: 'Token do Google expirado.' };
+    const audOk = Array.isArray(payload.aud) ? payload.aud.indexOf(clientId) >= 0 : payload.aud === clientId;
+    if (!audOk) throw { status: 401, error: 'Cliente não autorizado pelo Google.' };
+    const agoraMs = Date.now();
+    /* [SEGURANÇA] exp/iat obrigatórios e numéricos (antes um token sem exp
+       passava pela checagem `if (payload.exp && ...)`). */
+    if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) ||
+        payload.exp * 1000 <= agoraMs) {
+      throw { status: 401, error: 'Token do Google expirado.' };
+    }
+    if (typeof payload.iat !== 'number' || !Number.isFinite(payload.iat) ||
+        payload.iat * 1000 > agoraMs + 5 * 60 * 1000) {
+      throw { status: 401, error: 'Token do Google inválido (iat).' };
+    }
+    if (typeof payload.sub !== 'string' || !payload.sub) {
+      throw { status: 401, error: 'Token do Google sem identificador de usuário.' };
+    }
+    if (typeof payload.email !== 'string' || !payload.email ||
+        payload.email_verified !== true ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(payload.email)) {
+      throw { status: 400, error: 'O Google não retornou um e-mail verificado.' };
+    }
 
-    let certs = await buscarGoogleCerts();
+    const crypto = require('crypto');
+    const dadosAssinados = Buffer.from(partes[0] + '.' + partes[1], 'utf8');
+    let certs = await buscarGoogleCerts(false);
     let cert = certs.find(k => k && k.kid === header.kid);
     if (!cert) {
+      /* kid desconhecido: pode ser rotação de chave do Google — atualiza 1x */
       certs = await buscarGoogleCerts(true);
       cert = certs.find(k => k && k.kid === header.kid);
     }
     if (!cert) throw { status: 401, error: 'Chave pública do Google não encontrada.' };
-
-    const crypto = require('crypto');
-    let chave;
+    /* [CORREÇÃO/SEGURANÇA] O endpoint v3/certs do Google devolve chaves em
+       formato JWK (kty/n/e), não x5c. O código original lia cert.x5c[0] e
+       falhava SEMPRE — o login com Google nunca conseguia validar o token.
+       Aceita JWK (formato atual) e, por compatibilidade, x5c como
+       CERTIFICATE (o código antigo ainda usava o rótulo errado PUBLIC KEY). */
+    let chave = null;
     try {
-      if (cert.n && cert.e) {
+      if (cert.kty && cert.kty !== 'RSA') throw new Error('kty não suportado');
+      if (cert.alg && cert.alg !== 'RS256') throw new Error('alg não suportado');
+      if (cert.use && cert.use !== 'sig') throw new Error('use não suportado');
+      if (typeof cert.n === 'string' && typeof cert.e === 'string' &&
+          cert.n.length >= 128 && cert.n.length <= 2048 && cert.e.length <= 16) {
         chave = crypto.createPublicKey({
-          key: { kty: cert.kty || 'RSA', n: cert.n, e: cert.e },
+          key: { kty: 'RSA', n: cert.n, e: cert.e },
           format: 'jwk'
         });
-      } else if (Array.isArray(cert.x5c) && cert.x5c[0]) {
+      } else if (Array.isArray(cert.x5c) && typeof cert.x5c[0] === 'string' &&
+                 cert.x5c[0] && cert.x5c[0].length <= 16384) {
         chave = crypto.createPublicKey({
           key: Buffer.from(
             '-----BEGIN CERTIFICATE-----\n' +
-            String(cert.x5c[0]).match(/.{1,64}/g).join('\n') +
-            '\n-----END CERTIFICATE-----', 'utf8'
-          )
+            cert.x5c[0].match(/.{1,64}/g).join('\n') +
+            '\n-----END CERTIFICATE-----\n', 'utf8')
         });
-      } else {
-        throw new Error('JWK sem n/e e sem x5c');
       }
-    } catch (e) {
-      throw { status: 401, error: 'Chave pública do Google inválida.' };
-    }
-    const verificado = crypto.verify(
-      null,
-      Buffer.from(partes[0] + '.' + partes[1], 'utf8'),
-      chave,
-      assinatura
-    );
+    } catch (e) { chave = null; }
+    if (!chave) throw { status: 401, error: 'Chave pública do Google inválida.' };
+    let verificado = false;
+    try {
+      verificado = crypto.verify('RSA-SHA256', dadosAssinados, chave, assinatura);
+    } catch (e) { verificado = false; }
     if (!verificado) throw { status: 401, error: 'Assinatura do token do Google inválida.' };
 
-    if (!payload.email || !payload.email_verified) {
-      throw { status: 400, error: 'O Google não retornou um e-mail verificado.' };
-    }
     return {
-      email: String(payload.email).toLowerCase(),
-      name: payload.name || payload.email.split('@')[0],
-      picture: payload.picture || null,
+      email: payload.email.toLowerCase(),
+      name: String(payload.name || payload.email.split('@')[0]).slice(0, 120),
+      picture: payload.picture ? String(payload.picture).slice(0, 500) : null,
       sub: payload.sub
     };
   }
 
-  function loginComGoogle(idToken, contexto) {
-    const token = typeof idToken === 'string'
-      ? idToken
-      : String((idToken && (idToken.credential || idToken.id_token || idToken.idToken)) || '');
-    if (!token) throw { status: 400, error: 'ID Token do Google ausente.' };
+  function loginComGoogle(idToken) {
+    if (!idToken) throw { status: 400, error: 'ID Token do Google ausente.' };
     const clientId = String(process.env.GOOGLE_CLIENT_ID || '').trim();
     if (!clientId) throw { status: 500, error: 'GOOGLE_CLIENT_ID não configurado no servidor.' };
-
-    const ctx = contexto && typeof contexto === 'object' ? contexto : {};
-    const modoCriar = ctx.modo === 'criar';
-    const papel = modoCriar && ctx.role === 'dono' ? 'dono'
-      : modoCriar && ctx.role === 'dependente' ? 'dependente'
-      : 'cliente';
-    const salaoNome = String(ctx.salon_name || '').trim();
-    if (modoCriar && !ctx.aceite_privacidade) {
-      throw { status: 400, error: 'Marque "Li e aceito a Política de Privacidade e Termos de Uso" para criar a conta.', code: 'aceite_privacidade' };
-    }
-    if (papel === 'dono' && salaoNome.length < 2) {
-      throw { status: 400, error: 'Informe o nome do salão para criar a conta.', code: 'salon_name' };
-    }
 
     async function salvarSupabase(usuario) {
       if (!Supabase) return;
@@ -1200,19 +1273,18 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       }
     }
 
-    return validarGoogleIdToken(token, clientId).then(dados => {
+    return validarGoogleIdToken(idToken, clientId).then(dados => {
       const db = DB._d();
       const ident = dados.email;
       let usuario = IDX.usuarioPorEmail().get(ident) || null;
 
-      let barbearia = null;
       if (!usuario) {
         usuario = {
           id: DB.proximoId(),
-          role: papel,
-          name: String(ctx.name || '').trim() || dados.name,
+          role: 'cliente',
+          name: dados.name,
           email: dados.email,
-          phone: String(ctx.phone || '').replace(/\D/g, '').slice(0, 11),
+          phone: '',
           verified: 1,
           password_hash: null,
           google_sub: dados.sub,
@@ -1221,27 +1293,25 @@ function usuarioComSenhaPorIdentidade(db, ident) {
           created_at: new Date().toISOString(),
           prefs: { notif_email: 'sim', notif_sms: 'não', lembrete: '30' }
         };
-        if (papel === 'dependente') usuario.barbershop_id = null;
         db.users.push(usuario);
-        if (papel === 'dono') {
-          barbearia = provisionarSalao(usuario, salaoNome);
-          try {
-            var _refInternal = (typeof window !== 'undefined') ? window.__CC_INTERNAL : null;
-            if (_refInternal && typeof _refInternal.atribuirIndicacao === 'function') {
-              _refInternal.atribuirIndicacao(
-                usuario, barbearia,
-                String(ctx.ref || '').trim().toUpperCase().slice(0, 20),
-                String(ctx.visitor_id || '').trim().slice(0, 128)
-              );
-            }
-          } catch (e) {
-            console.error('[auth] falha ao atribuir indicação:', e && (e.error || e.message));
-          }
-        }
-        DB.salvar();
+        DB.salvar('users');
         salvarSupabase(usuario);
       } else {
-        if (!usuario.google_sub) usuario.google_sub = dados.sub;
+        /* [SEGURANÇA] google_sub é imutável: se a conta já tem um sub
+           vinculado, só aceita o mesmo (evita troca silenciosa de vínculo). */
+        if (usuario.google_sub && String(usuario.google_sub) !== String(dados.sub)) {
+          throw { status: 409, error: 'Esta conta já está vinculada a outra conta Google.' };
+        }
+        if (!usuario.google_sub) {
+          usuario.google_sub = dados.sub;
+          /* Conta pré-existente sem e-mail verificado: ao vincular via Google
+             (e-mail comprovado), invalida senha antiga e sessões para que
+             ninguém que tenha criado a conta antes mantenha acesso por senha. */
+          if (!usuario.verified) {
+            usuario.password_hash = null;
+            logoutTodos(usuario.id);
+          }
+        }
         if (!usuario.foto_url && dados.picture) usuario.foto_url = dados.picture;
         if (!usuario.name && dados.name) usuario.name = dados.name;
         usuario.verified = 1;
@@ -1249,7 +1319,11 @@ function usuarioComSenhaPorIdentidade(db, ident) {
         salvarSupabase(usuario);
       }
 
-      criarSessao(usuario.id);
+      const sessao = criarSessao(usuario.id);
+      let barbearia = null;
+      if (usuario.role === 'dono' || usuario.role === 'barbeiro') {
+        barbearia = salaoDoUsuario(usuario);
+      }
       try {
         var _apiGlobal = (typeof window !== 'undefined') ? (window.API || null) : null;
         var _auditFn = _apiGlobal ? _apiGlobal._auditLog : null;
@@ -1257,7 +1331,7 @@ function usuarioComSenhaPorIdentidade(db, ident) {
       } catch (e) { /* audit não derruba login */ }
 
       return {
-        token: localStorage.getItem('token'),
+        token: sessao.token,
         user: publicUser(usuario),
         barbershop: barbearia
       };
@@ -1270,6 +1344,34 @@ function usuarioComSenhaPorIdentidade(db, ident) {
     var d = DB._d();
     d.sessions = (d.sessions || []).filter(function(s) { return s.user_id !== userId; });
     DB.salvar('sessions');
+    /* [SEGURANÇA] Trocar/redefinir senha (ou sair de todos os dispositivos)
+       também revoga links mágicos, tokens de redefinição e códigos OTP
+       pendentes do usuário — antes só as sessões eram invalidadas. */
+    try {
+      var mudou = false;
+      var uid = String(userId);
+      if (Array.isArray(d.reset_tokens)) {
+        var nr = d.reset_tokens.filter(function(t) { return String(t.user_id) !== uid; });
+        if (nr.length !== d.reset_tokens.length) { d.reset_tokens = nr; mudou = true; }
+      }
+      if (Array.isArray(d.magic_tokens)) {
+        var nm = d.magic_tokens.filter(function(t) { return String(t.user_id) !== uid; });
+        if (nm.length !== d.magic_tokens.length) { d.magic_tokens = nm; mudou = true; }
+      }
+      var u = (d.users || []).find(function(x) { return String(x.id) === uid; });
+      if (u && Array.isArray(d.sms_codes)) {
+        var em = u.email ? String(u.email).trim().toLowerCase() : '';
+        var tel = u.phone ? String(u.phone).replace(/\D/g, '') : '';
+        var ns = d.sms_codes.filter(function(c) {
+          var ci = String(c.ident || '').trim().toLowerCase();
+          if (em && ci === em) return false;
+          if (tel && ci === tel) return false;
+          return true;
+        });
+        if (ns.length !== d.sms_codes.length) { d.sms_codes = ns; mudou = true; }
+      }
+      if (mudou) DB.salvar(['reset_tokens', 'magic_tokens', 'sms_codes']);
+    } catch (e) { /* limpeza best-effort; nunca impede o logout */ }
   }
 
   return {

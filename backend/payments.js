@@ -65,7 +65,29 @@
      (NODE_ENV não definido no hPanel) deixaria a cobrança demo — que não
      move dinheiro — valendo como pagamento real. */
   function ambienteProducao() {
-    return String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production';
+    if (String(process.env.NODE_ENV || '').trim().toLowerCase() === 'production') return true;
+    /* Hostinger/hPanel nem sempre define NODE_ENV. APP_URL https público
+       (fora de localhost) também caracteriza produção — fail-closed para a
+       simulação de pagamento, que nunca pode valer como pagamento real. */
+    const appUrl = String(process.env.APP_URL || '').trim();
+    if (/^https:\/\//i.test(appUrl)) {
+      try {
+        const host = new URL(appUrl).hostname.toLowerCase();
+        if (host && host !== 'localhost' && host !== '127.0.0.1' &&
+            host !== '0.0.0.0' && !/\.local$/.test(host)) return true;
+      } catch (e) { /* URL inválida não caracteriza produção */ }
+    }
+    /* Banco remoto (URL de Postgres fora de localhost) também indica deploy
+       real — mesmo que NODE_ENV e APP_URL tenham sido esquecidos. */
+    const dbUrl = String(process.env.DATABASE_URL || '').trim();
+    if (/^postgres(ql)?:\/\//i.test(dbUrl)) {
+      try {
+        const dbHost = new URL(dbUrl).hostname.toLowerCase();
+        if (dbHost && dbHost !== 'localhost' && dbHost !== '127.0.0.1' &&
+            dbHost !== '::1' && !/\.local$/.test(dbHost)) return true;
+      } catch (e) { /* URL inválida */ }
+    }
+    return false;
   }
 
   /* Simulação só fora de produção E com opt-in explícito, para não
@@ -496,6 +518,19 @@
     return { vencidos: vencidosCount };
   }
 
+  /* [SEGURANÇA] Validação única para ativar pagamento real via Mercado Pago:
+     nunca reativa cobrança já estornada e exige que o valor pago confira com
+     o valor cobrado (mesma regra do webhook). */
+  function pagamentoMPConfere(pag, det) {
+    if (!pag || !det) return false;
+    if (pag.refunded_at) return false;
+    if (det.transaction_amount != null && pag.amount_cents != null) {
+      const valorCents = Math.round(Number(det.transaction_amount) * 100);
+      if (Number.isFinite(valorCents) && valorCents !== Math.round(Number(pag.amount_cents))) return false;
+    }
+    return true;
+  }
+
   /** Consulta a situação de uma cobrança (polling da tela). */
   async function statusCobranca(paymentId) {
     const { shop } = exigirDonoLocal();
@@ -513,7 +548,12 @@
     if (pag.provider === 'mercadopago' && pag.provider_id) {
       const det = await consultarMercadoPago(pag.provider_id);
       const situacao = situacaoMercadoPago(det);
-      if (situacao === 'PAID') aplicarPagamento(pag);
+      if (situacao === 'PAID') {
+        /* [SEGURANÇA] mesma validação do webhook: não ativa se já estornada
+           ou se o valor pago no MP diverge do valor cobrado. */
+        if (pagamentoMPConfere(pag, det)) aplicarPagamento(pag);
+        else console.error('[status] pagamento divergente/estornado ignorado: ' + pag.id);
+      }
       else if (situacao === 'REFUNDED') {
         pag.refunded_at = agoraMsISO();
         pag.refund_reason = 'mercadopago';
@@ -665,7 +705,7 @@
       if (Array.isArray(db.notifications)) {
         db.notifications.push({
           id: DB.proximoId(),
-          user_id: (shop && shop.owner_id) || null,
+          user_id: (shop && (shop.owner_user_id || shop.owner_id)) || null,
           barbershop_id: shop ? shop.id : null,
           type: 'payment',
           title: 'Estorno processado',
@@ -677,7 +717,7 @@
       }
       var Mailer;
       try { Mailer = require('./mailer'); } catch (e) { return; }
-      const dono = db.users.find(u => u.id === (shop && shop.owner_id));
+      const dono = db.users.find(u => u.id === (shop && (shop.owner_user_id || shop.owner_id)));
       if (dono && dono.email && Mailer && Mailer.enviarEmail) {
         var esc = function (s) {
           return String(s == null ? '' : s)
@@ -799,19 +839,15 @@
     const situacao = situacaoMercadoPago(det);
     if (situacao === 'PAID') {
       /* [SEGURANÇA] Uma cobrança já estornada não pode ser reativada por
-         um evento de pagamento posterior ou repetido. */
+         um evento de pagamento posterior ou repetido; o valor pago precisa
+         conferir com o valor cobrado (evento forjado/recombination). */
       if (pag.refunded_at) {
         console.warn('[webhook] pagamento ja estornado, ativacao ignorada: ' + pag.id);
         return { ignored: true, motivo: 'cobranca_estornada' };
       }
-      /* [SEGURANÇA] Confere o valor informado no evento contra o valor
-         cobrado. Divergência indica evento forjado ou recombination. */
-      if (det && det.transaction_amount != null && pag.amount_cents != null) {
-        const valorCents = Math.round(Number(det.transaction_amount) * 100);
-        if (Number.isFinite(valorCents) && valorCents !== Math.round(Number(pag.amount_cents))) {
-          console.error('[webhook] valor divergente para ' + pag.id + ' — ativacao bloqueada');
-          return { ignored: true, motivo: 'valor_divergente' };
-        }
+      if (!pagamentoMPConfere(pag, det)) {
+        console.error('[webhook] valor divergente para ' + pag.id + ' — ativacao bloqueada');
+        return { ignored: true, motivo: 'valor_divergente' };
       }
       const mudou = aplicarPagamento(pag);
       return { ok: true, payment_db_id: pag.id, applied: mudou };

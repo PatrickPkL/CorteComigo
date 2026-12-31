@@ -17,22 +17,38 @@ exports.up = async function (knex) {
   /* Senhas das roles via ambiente ÔÇö evita credenciais reais no c├│digo-fonte.
      Configure CC_APP_DB_PASSWORD, CC_READONLY_DB_PASSWORD e CC_ADMIN_DB_PASSWORD
      no seu .env para a instala├º├úo local (ver .env.example). */
-  function senhaRole(v) { return process.env[v] || 'cc_DEMO_altere_esta_senha'; }
+  function senhaRole(v) {
+    const val = String(process.env[v] || '').trim();
+    if (val) return val.replace(/'/g, "''");
+    /* [SEGURANÇA] Nunca usa senha fixa pública. Sem a variável, gera uma
+       senha aleatória: as roles continuam utilizáveis via SET ROLE pela
+       conexão da aplicação (que não usa a senha delas), mas ninguém
+       consegue logar diretamente com a senha antiga do repositório. */
+    return require('crypto').randomBytes(24).toString('hex');
+  }
+  const senhaApp = senhaRole('CC_APP_DB_PASSWORD');
+  const senhaReadonly = senhaRole('CC_READONLY_DB_PASSWORD');
+  const senhaAdmin = senhaRole('CC_ADMIN_DB_PASSWORD');
 
   // Roles idempotentes
   await knex.raw(`
     DO $$
     BEGIN
       IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cortecerto_app') THEN
-        CREATE ROLE cortecerto_app LOGIN PASSWORD '${senhaRole('CC_APP_DB_PASSWORD')}';
+        CREATE ROLE cortecerto_app LOGIN PASSWORD '${senhaApp}';
       END IF;
       IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cortecerto_readonly') THEN
-        CREATE ROLE cortecerto_readonly LOGIN PASSWORD '${senhaRole('CC_READONLY_DB_PASSWORD')}';
+        CREATE ROLE cortecerto_readonly LOGIN PASSWORD '${senhaReadonly}';
       END IF;
       IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'cortecerto_admin') THEN
-        CREATE ROLE cortecerto_admin LOGIN PASSWORD '${senhaRole('CC_ADMIN_DB_PASSWORD')}';
+        CREATE ROLE cortecerto_admin LOGIN PASSWORD '${senhaAdmin}';
       END IF;
     END $$;`);
+  /* Reaplica as senhas configuradas via ambiente (idempotente): se a role já
+     existia com a senha padrão antiga/clonada, ela passa a valer a do .env. */
+  await knex.raw(`ALTER ROLE cortecerto_app WITH PASSWORD '${senhaApp}';`);
+  await knex.raw(`ALTER ROLE cortecerto_readonly WITH PASSWORD '${senhaReadonly}';`);
+  await knex.raw(`ALTER ROLE cortecerto_admin WITH PASSWORD '${senhaAdmin}';`);
 
   // Super-admin ignora RLS ÔÇö somente quando o executor ├® superuser
   // (ex.: Postgres local). Em hosts gerenciados (Render/Neon/etc.) o

@@ -140,6 +140,17 @@ function temEmailReal() {
   return !DEMO_MODE;
 }
 
+/* Escapa dados dinâmicos (nomes, endereços, assuntos digitados pelo usuário)
+   antes de entrar no HTML dos e-mails — evita injeção de marcação/cabeçalho. */
+function esc(v) {
+  return String(v === null || v === undefined ? "" : v)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
 function mascaraEmail(email) {
   var s = String(email || "").split("@");
   if (s.length !== 2) return "[oculto]";
@@ -175,7 +186,7 @@ function enviarEmailComTimeout(destino, tag) {
       transporter.sendMail(mailOptions)
         .then(function () {
           clearTimeout(timer);
-          console.log("[EMAIL] Enviado:", tag || "email", "->", destino.to);
+          console.log("[EMAIL] Enviado:", tag || "email", "->", mascaraEmail(destino.to));
           resolve();
         })
         .catch(function (err) {
@@ -213,14 +224,14 @@ function containerHTML(conteudo) {
 }
 
 function botaoHTML(href, texto) {
-  return '<a href="' + href + '" style="display:inline-block;background-color:#b8863b;color:#ffffff;text-decoration:none;padding:14px 32px;border-radius:6px;font-size:16px;font-weight:600;margin:20px 0;">' + texto + "</a>";
+  return '<a href="' + esc(href) + '" style="display:inline-block;background-color:#b8863b;color:#ffffff;text-decoration:none;padding:14px 32px;border-radius:6px;font-size:16px;font-weight:600;margin:20px 0;">' + esc(texto) + "</a>";
 }
 
 function enviarLinkMagico(email, token, nome) {
   var link = APP_URL + "/magic-link?token=" + token;
 
   var conteudo =
-    '<p style="color:#333333;font-size:16px;margin:0 0 16px 0;">Olá' + (nome ? ", " + nome : "") + "!</p>" +
+    '<p style="color:#333333;font-size:16px;margin:0 0 16px 0;">Olá' + (nome ? ", " + esc(nome) : "") + "!</p>" +
     '<p style="color:#555555;font-size:14px;margin:0 0 24px 0;">Clique no botão abaixo para acessar sua conta no Corte Comigo. Não é necessário senha.</p>' +
     '<div style="text-align:center;">' +
       botaoHTML(link, "Entrar no Corte Comigo") +
@@ -256,11 +267,12 @@ function enviarRecuperacao(email, token, nome) {
   var link = APP_URL + "/magic-link?token=" + token;
 
   if (DEMO_MODE) {
-    console.log("[EMAIL - MODO DEMO] link de recuperacao -> " + link);
+    /* nunca logar o link: contém token de acesso de uso único */
+    console.log("[EMAIL - MODO DEMO] recuperar-acesso (link omitido)");
   }
 
   var conteudo =
-    '<p style="color:#333333;font-size:16px;margin:0 0 16px 0;">Olá' + (nome ? ", " + nome : "") + "!</p>" +
+    '<p style="color:#333333;font-size:16px;margin:0 0 16px 0;">Olá' + (nome ? ", " + esc(nome) : "") + "!</p>" +
     '<p style="color:#555555;font-size:14px;margin:0 0 24px 0;">Recebemos um pedido para recuperar o acesso à sua conta no Corte Comigo.</p>' +
     '<p style="color:#555555;font-size:14px;margin:0 0 24px 0;">Clique no botão abaixo para entrar na sua conta. Não é necessária senha.</p>' +
     '<div style="text-align:center;">' +
@@ -278,7 +290,7 @@ function enviarRecuperacao(email, token, nome) {
 
 function enviarCodigoRecuperacao(email, codigo, nome) {
   var conteudo =
-    '<p style="color:#333333;font-size:16px;margin:0 0 16px 0;">Olá' + (nome ? ", " + nome : "") + "!</p>" +
+    '<p style="color:#333333;font-size:16px;margin:0 0 16px 0;">Olá' + (nome ? ", " + esc(nome) : "") + "!</p>" +
     '<p style="color:#555555;font-size:14px;margin:0 0 24px 0;">Recebemos um pedido para recuperar o acesso à sua conta no Corte Comigo. Use o código abaixo para entrar:</p>' +
     '<div style="text-align:center;background-color:#f9f9f9;border-radius:8px;padding:24px;margin:16px 0;">' +
       '<span style="display:inline-block;color:#b8863b;font-size:40px;font-weight:800;letter-spacing:10px;font-family:monospace;">' + String(codigo) + "</span>" +
@@ -297,11 +309,12 @@ function enviarRedefinicaoSenha(email, token, nome) {
   var link = APP_URL + "/admin/redefinir-senha.html?token=" + token;
 
   if (DEMO_MODE) {
-    console.log("[EMAIL - MODO DEMO] link de redefinição de senha -> " + link);
+    /* nunca logar o link: contém token de redefinição de uso único */
+    console.log("[EMAIL - MODO DEMO] redefinir-senha (link omitido)");
   }
 
   var conteudo =
-    '<p style="color:#333333;font-size:16px;margin:0 0 16px 0;">Olá' + (nome ? ", " + nome : "") + "!</p>" +
+    '<p style="color:#333333;font-size:16px;margin:0 0 16px 0;">Olá' + (nome ? ", " + esc(nome) : "") + "!</p>" +
     '<p style="color:#555555;font-size:14px;margin:0 0 24px 0;">Recebemos um pedido para redefinir a senha da sua conta no Corte Comigo.</p>' +
     '<p style="color:#555555;font-size:14px;margin:0 0 24px 0;">Clique no botão abaixo para criar uma nova senha.</p>' +
     '<div style="text-align:center;">' +
@@ -319,7 +332,8 @@ function enviarRedefinicaoSenha(email, token, nome) {
 
 function enviarNotificacaoReembolsoAdmin(dados) {
   if (DEMO_MODE) {
-    console.log("[EMAIL - MODO DEMO] notificação reembolso admin ->", dados);
+    /* sem PII/chave Pix nos logs */
+    console.log("[EMAIL - MODO DEMO] notificacao-reembolso-admin (dados omitidos)");
     return Promise.resolve();
   }
 
@@ -328,12 +342,12 @@ function enviarNotificacaoReembolsoAdmin(dados) {
   var conteudo =
     '<p style="color:#333333;font-size:16px;margin:0 0 16px 0;">Nova solicitação de reembolso recebida (CDC Art. 49).</p>' +
     '<div style="background-color:#f9f9f9;border-radius:6px;padding:16px;margin:16px 0;">' +
-      '<p style="color:#333333;font-size:14px;margin:0 0 8px 0;"><strong>Usuário:</strong> ' + (dados.usuario_nome || "—") + '</p>' +
-      '<p style="color:#333333;font-size:14px;margin:0 0 8px 0;"><strong>Loja:</strong> ' + (dados.loja_nome || "—") + '</p>' +
-      '<p style="color:#333333;font-size:14px;margin:0 0 8px 0;"><strong>Plano:</strong> ' + (dados.plano_nome || "—") + '</p>' +
+      '<p style="color:#333333;font-size:14px;margin:0 0 8px 0;"><strong>Usuário:</strong> ' + esc(dados.usuario_nome || "—") + '</p>' +
+      '<p style="color:#333333;font-size:14px;margin:0 0 8px 0;"><strong>Loja:</strong> ' + esc(dados.loja_nome || "—") + '</p>' +
+      '<p style="color:#333333;font-size:14px;margin:0 0 8px 0;"><strong>Plano:</strong> ' + esc(dados.plano_nome || "—") + '</p>' +
       '<p style="color:#333333;font-size:14px;margin:0 0 8px 0;"><strong>Valor do plano:</strong> R$ ' + valorFmt + '</p>' +
-      '<p style="color:#333333;font-size:14px;margin:0 0 8px 0;"><strong>Chave Pix (EVP):</strong> <code style="background:#f0f0f0;padding:4px 8px;border-radius:4px;font-family:monospace;">' + (dados.chave_pix || "—") + '</code></p>' +
-      '<p style="color:#333333;font-size:14px;margin:0;"><strong>Motivo:</strong> ' + (dados.motivo || "—") + '</p>' +
+      '<p style="color:#333333;font-size:14px;margin:0 0 8px 0;"><strong>Chave Pix (EVP):</strong> <code style="background:#f0f0f0;padding:4px 8px;border-radius:4px;font-family:monospace;">' + esc(dados.chave_pix || "—") + '</code></p>' +
+      '<p style="color:#333333;font-size:14px;margin:0;"><strong>Motivo:</strong> ' + esc(dados.motivo || "—") + '</p>' +
     "</div>" +
     '<p style="color:#555555;font-size:14px;margin:16px 0 0 0;">Acesse o painel Super Admin > Suporte > Reembolsos para analisar.</p>';
 
@@ -347,12 +361,12 @@ function enviarNotificacaoReembolsoAdmin(dados) {
 
 function enviarConfirmacaoAgendamento(email, dados) {
   var conteudo =
-    '<p style="color:#333333;font-size:16px;margin:0 0 16px 0;">Olá, ' + (dados.clienteNome || "cliente") + "!</p>" +
-    '<p style="color:#555555;font-size:14px;margin:0 0 8px 0;">Seu agendamento em <strong>' + (dados.salaoNome || "") + "</strong> foi confirmado:</p>" +
+    '<p style="color:#333333;font-size:16px;margin:0 0 16px 0;">Olá, ' + esc(dados.clienteNome || "cliente") + "!</p>" +
+    '<p style="color:#555555;font-size:14px;margin:0 0 8px 0;">Seu agendamento em <strong>' + esc(dados.salaoNome || "") + "</strong> foi confirmado:</p>" +
     '<div style="background-color:#f9f9f9;border-radius:6px;padding:16px;margin:16px 0;">' +
-      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Serviço:</strong> ' + (dados.servicos || "") + "</p>" +
-      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Data:</strong> ' + (dados.data || "") + "</p>" +
-      '<p style="color:#333333;font-size:14px;margin:0;"><strong>Hora:</strong> ' + (dados.hora || "") + "</p>" +
+      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Serviço:</strong> ' + esc(dados.servicos || "") + "</p>" +
+      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Data:</strong> ' + esc(dados.data || "") + "</p>" +
+      '<p style="color:#333333;font-size:14px;margin:0;"><strong>Hora:</strong> ' + esc(dados.hora || "") + "</p>" +
     "</div>" +
     '<p style="color:#555555;font-size:14px;margin:16px 0 0 0;">Até lá!</p>';
 
@@ -368,11 +382,11 @@ function enviarNovoAgendamento(email, dados) {
   var conteudo =
     '<p style="color:#333333;font-size:16px;margin:0 0 16px 0;">Novo agendamento recebido!</p>' +
     '<div style="background-color:#f9f9f9;border-radius:6px;padding:16px;margin:16px 0;">' +
-      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Cliente:</strong> ' + (dados.clienteNome || "") + "</p>" +
-      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Salaão:</strong> ' + (dados.salaoNome || "") + "</p>" +
-      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Serviço:</strong> ' + (dados.servicos || "") + "</p>" +
-      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Data:</strong> ' + (dados.data || "") + "</p>" +
-      '<p style="color:#333333;font-size:14px;margin:0;"><strong>Hora:</strong> ' + (dados.hora || "") + "</p>" +
+      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Cliente:</strong> ' + esc(dados.clienteNome || "") + "</p>" +
+      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Salaão:</strong> ' + esc(dados.salaoNome || "") + "</p>" +
+      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Serviço:</strong> ' + esc(dados.servicos || "") + "</p>" +
+      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Data:</strong> ' + esc(dados.data || "") + "</p>" +
+      '<p style="color:#333333;font-size:14px;margin:0;"><strong>Hora:</strong> ' + esc(dados.hora || "") + "</p>" +
     "</div>";
 
   return enviarEmailComTimeout({
@@ -407,9 +421,9 @@ function enviarBoasVindas(dados) {
     : null;
 
   var conteudo =
-    '<p style="color:#333333;font-size:16px;margin:0 0 16px 0;">Bem-vindo ao Corte Comigo, ' + (dados.nome || "") + "!</p>" +
-    '<p style="color:#555555;font-size:14px;margin:0 0 8px 0;">Sua conta no salão <strong>' + (dados.nomeSalao || "") + "</strong> foi criada." +
-    (dados.trialDias ? " Você tem <strong>" + dados.trialDias + " dias</strong> de teste grátis." : "") +
+    '<p style="color:#333333;font-size:16px;margin:0 0 16px 0;">Bem-vindo ao Corte Comigo, ' + esc(dados.nome || "") + "!</p>" +
+    '<p style="color:#555555;font-size:14px;margin:0 0 8px 0;">Sua conta no salão <strong>' + esc(dados.nomeSalao || "") + "</strong> foi criada." +
+    (dados.trialDias ? " Você tem <strong>" + esc(dados.trialDias) + " dias</strong> de teste grátis." : "") +
     "</p>" +
     '<p style="color:#555555;font-size:14px;margin:0 0 16px 0;">Comece agora mesmo:</p>' +
     '<div style="background-color:#f9f9f9;border-radius:6px;padding:16px;margin:16px 0;">' +
@@ -420,7 +434,7 @@ function enviarBoasVindas(dados) {
     "</div>" +
     (linkAgend
       ? '<p style="color:#555555;font-size:14px;margin:0 0 6px 0;">Seu link exclusivo de agendamento:</p>' +
-        '<p style="font-size:13px;word-break:break-all;margin:0 0 16px 0;"><a href="' + linkAgend + '" style="color:#b8863b;">' + linkAgend + "</a></p>"
+        '<p style="font-size:13px;word-break:break-all;margin:0 0 16px 0;"><a href="' + esc(linkAgend) + '" style="color:#b8863b;">' + esc(linkAgend) + "</a></p>"
       : "") +
     '<div style="text-align:center;">' +
       (linkAgend ? botaoHTML(linkAgend, "Abrir meu link de agendamento") + "<br><br>" : "") +
@@ -448,18 +462,18 @@ function enviarLembrete(email, dados) {
   var linkAgenda = dados.linkAgendamento || null;
 
   var conteudo =
-    '<p style="color:#333333;font-size:16px;margin:0 0 16px 0;">Olá' + (dados.nome ? ", " + dados.nome : "") + "!</p>" +
+    '<p style="color:#333333;font-size:16px;margin:0 0 16px 0;">Olá' + (dados.nome ? ", " + esc(dados.nome) : "") + "!</p>" +
     '<p style="color:#555555;font-size:14px;margin:0 0 8px 0;">Este é um aviso do compromisso que você marcou no site:</p>' +
-    '<p style="color:#555555;font-size:14px;margin:0 0 8px 0;">Seu agendamento é <strong>' + quando + "</strong>:</p>" +
+    '<p style="color:#555555;font-size:14px;margin:0 0 8px 0;">Seu agendamento é <strong>' + esc(quando) + "</strong>:</p>" +
     '<div style="background-color:#f9f9f9;border-radius:6px;padding:16px;margin:16px 0;">' +
-      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Salão:</strong> ' + (dados.salaoNome || "") + "</p>" +
-      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Serviço:</strong> ' + (dados.servicos || "") + "</p>" +
-      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Hora:</strong> ' + (dados.hora || "") + "</p>" +
-      (dados.endereco ? '<p style="color:#333333;font-size:14px;margin:0;"><strong>Endereço:</strong> ' + dados.endereco + "</p>" : "") +
+      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Salão:</strong> ' + esc(dados.salaoNome || "") + "</p>" +
+      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Serviço:</strong> ' + esc(dados.servicos || "") + "</p>" +
+      '<p style="color:#333333;font-size:14px;margin:0 0 6px 0;"><strong>Hora:</strong> ' + esc(dados.hora || "") + "</p>" +
+      (dados.endereco ? '<p style="color:#333333;font-size:14px;margin:0;"><strong>Endereço:</strong> ' + esc(dados.endereco) + "</p>" : "") +
     "</div>" +
     (dados.isCliente && linkAgenda
       ? '<p style="color:#555555;font-size:14px;margin:0 0 6px 0;">Precisa marcar outro horário? Use seu link:</p>' +
-        '<p style="font-size:13px;word-break:break-all;margin:0 0 16px 0;"><a href="' + linkAgenda + '" style="color:#b8863b;">' + linkAgenda + "</a></p>"
+        '<p style="font-size:13px;word-break:break-all;margin:0 0 16px 0;"><a href="' + esc(linkAgenda) + '" style="color:#b8863b;">' + esc(linkAgenda) + "</a></p>"
       : "") +
     '<div style="text-align:center;">' +
       (dados.isCliente && linkAgenda
@@ -488,6 +502,7 @@ module.exports = {
   enviarNovoAgendamento: enviarNovoAgendamento,
   enviarBoasVindas: enviarBoasVindas,
   enviarLembrete: enviarLembrete,
+  enviarEmail: enviarEmailComTimeout,
   criarTransporterEmail: criarTransporter,
   resolverIPsGmail: resolverIPv4
 };

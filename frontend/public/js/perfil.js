@@ -322,7 +322,7 @@ document.addEventListener('DOMContentLoaded', () => {
   }
 
   function cardSalao(l) {
-    const capa = l.logo_url || l.cover_url; // foto de perfil manda no card
+    const capa = urlImagemSegura(l.logo_url || l.cover_url); // foto de perfil manda no card
     const capaStyle = capa ? ' style="background:#000 url(&quot;' + esc(capa) + '&quot;) center/cover no-repeat;"' : '';
     return '<div class="fav-card">' +
       '<a href="/salao?id=' + encodeURIComponent(l.id) + '" class="salon-card">' +

@@ -281,7 +281,7 @@ async function slugUnico(nome) {
   const existe = async (slug) => !!await asAdmin(trx => trx('barbershops').where('slug', slug).first());
   if (!(await existe(base))) return base;
   for (let i = 0; i < 50; i++) {
-    const cand = base + '-' + Math.floor(Math.random() * 900 + 100);
+    const cand = base + '-' + require('crypto').randomInt(100, 1000);
     if (!(await existe(cand))) return cand;
   }
   throw { status: 500, error: 'Não foi possível gerar um identificador único para o salão.' };

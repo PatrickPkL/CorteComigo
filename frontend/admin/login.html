@@ -47,7 +47,7 @@
           <div class="login-tab" id="tab-cli-criar">Criar conta</div>
         </div>
 
-        <form id="form-cli-login">
+        <form method="post" id="form-cli-login">
           <div class="field">
             <label for="cli-email-login">E-mail</label>
             <input type="email" id="cli-email-login" placeholder="seu@email.com" required>
@@ -69,7 +69,7 @@
           </p>
         </form>
 
-        <form id="form-cli-cadastro" style="display:none;">
+        <form method="post" id="form-cli-cadastro" style="display:none;">
           <div class="field">
             <label for="cli-nome">Nome completo</label>
             <input type="text" id="cli-nome" placeholder="Seu nome" required>
@@ -96,8 +96,8 @@
           </div>
           <label class="checkbox-lgpd" style="display:flex;gap:8px;align-items:flex-start;font-size:13px;color:#aaa;margin:12px 0 4px;cursor:pointer;">
             <input type="checkbox" name="aceite_privacidade" required style="margin-top:3px;accent-color:#f5c518;">
-            Li e aceito a <a href="/privacidade" target="_blank" style="color:#f5c518;">Política de Privacidade</a>
-            e os <a href="/termos" target="_blank" style="color:#f5c518;">Termos de Uso</a>.
+            Li e aceito a <a href="/privacidade" target="_blank" rel="noopener noreferrer" style="color:#f5c518;">Política de Privacidade</a>
+            e os <a href="/termos" target="_blank" rel="noopener noreferrer" style="color:#f5c518;">Termos de Uso</a>.
           </label>
           <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center;">Criar conta</button>
           <div class="cc-google-slot" data-google-slot="cli-criar"></div>
@@ -111,7 +111,7 @@
           <div class="login-tab" id="tab-dono-criar">Criar conta</div>
         </div>
 
-        <form id="form-dono-login">
+        <form method="post" id="form-dono-login">
           <div class="field">
             <label for="dono-tel">Telefone ou e-mail</label>
             <input type="text" id="dono-tel" placeholder="(71) 99999-0000 · voce@email.com" required>
@@ -133,7 +133,7 @@
           </p>
         </form>
 
-        <form id="form-dono-cadastro" style="display:none;">
+        <form method="post" id="form-dono-cadastro" style="display:none;">
           <div class="field">
             <label for="cad-nome-resp">Seu nome</label>
             <input type="text" id="cad-nome-resp" placeholder="Nome do responsável" required>
@@ -164,8 +164,8 @@
           </div>
           <label class="checkbox-lgpd" style="display:flex;gap:8px;align-items:flex-start;font-size:13px;color:#aaa;margin:12px 0 4px;cursor:pointer;">
             <input type="checkbox" name="aceite_privacidade" required style="margin-top:3px;accent-color:#f5c518;">
-            Li e aceito a <a href="/privacidade" target="_blank" style="color:#f5c518;">Política de Privacidade</a>
-            e os <a href="/termos" target="_blank" style="color:#f5c518;">Termos de Uso</a>.
+            Li e aceito a <a href="/privacidade" target="_blank" rel="noopener noreferrer" style="color:#f5c518;">Política de Privacidade</a>
+            e os <a href="/termos" target="_blank" rel="noopener noreferrer" style="color:#f5c518;">Termos de Uso</a>.
           </label>
           <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center;">Criar conta do salão</button>
           <div class="cc-google-slot" data-google-slot="dono-criar"></div>
@@ -179,7 +179,7 @@
           <div class="login-tab" id="tab-dep-criar">Criar conta</div>
         </div>
 
-        <form id="form-dep-login">
+        <form method="post" id="form-dep-login">
           <p style="color:var(--text-muted); font-size:13.5px; margin:0 0 14px 0;">
             Use seu <strong>login e senha</strong>. Se a sua conta ainda não foi
             vinculada, o <strong>Código Único</strong> da empresa é opcional nesta
@@ -210,7 +210,7 @@
           </p>
         </form>
 
-        <form id="form-dep-cadastro" style="display:none;">
+        <form method="post" id="form-dep-cadastro" style="display:none;">
           <p style="color:var(--text-muted); font-size:13.5px; margin:0 0 14px 0;">
             Crie sua conta de funcionário. Depois de entrar, você vincula sua conta
             ao salão informando o <strong>Código Único</strong> da empresa.</p>
@@ -240,8 +240,8 @@
           </div>
           <label class="checkbox-lgpd" style="display:flex;gap:8px;align-items:flex-start;font-size:13px;color:#aaa;margin:12px 0 4px;cursor:pointer;">
             <input type="checkbox" name="aceite_privacidade" required style="margin-top:3px;accent-color:#f5c518;">
-            Li e aceito a <a href="/privacidade" target="_blank" style="color:#f5c518;">Política de Privacidade</a>
-            e os <a href="/termos" target="_blank" style="color:#f5c518;">Termos de Uso</a>.
+            Li e aceito a <a href="/privacidade" target="_blank" rel="noopener noreferrer" style="color:#f5c518;">Política de Privacidade</a>
+            e os <a href="/termos" target="_blank" rel="noopener noreferrer" style="color:#f5c518;">Termos de Uso</a>.
           </label>
           <button type="submit" class="btn btn-primary" style="width:100%; justify-content:center;">Criar conta de funcionário</button>
           <div class="cc-google-slot" data-google-slot="dep-criar"></div>
@@ -253,7 +253,7 @@
         <div class="demo-hint" id="banner-codigo" hidden></div>
         <h3 class="section-title" style="margin-bottom:12px;">Código de verificação</h3>
         <p id="codigo-info" style="color:var(--text-muted); font-size:13.5px; margin-bottom:14px;"></p>
-        <form id="form-verificar-codigo">
+        <form method="post" id="form-verificar-codigo">
           <div class="field">
             <label for="input-codigo">Código de 6 dígitos</label>
             <input type="text" id="input-codigo" maxlength="6" inputmode="numeric"
@@ -299,7 +299,7 @@
         <h3 class="section-title" style="margin-bottom:12px;">Recuperar acesso</h3>
         <p style="color:var(--text-muted); font-size:13.5px; margin-bottom:14px;">
           Informe o e-mail cadastrado. Enviaremos um código de 6 dígitos para você criar uma nova senha e entrar na conta.</p>
-        <form id="form-recuperar">
+        <form method="post" id="form-recuperar">
           <div class="field">
             <label for="input-rec-email">E-mail cadastrado</label>
             <input type="email" id="input-rec-email" placeholder="voce@email.com" required autocomplete="email">
@@ -330,17 +330,7 @@
   <p style="font-size:10px;color:var(--text-muted);margin:6px 0 0;opacity:0.6;">© 2026 Corte Comigo — LGPD (Lei 13.709/2018)</p>
   <p id="cc-build" style="font-size:10px;color:var(--text-muted);margin:4px 0 0;opacity:0.45;font-family:monospace;">build —</p>
 </footer>
-<script>
-/* Só para diagnóstico: mostra qual build está no ar. */
-fetch('/api/versao', { cache: 'no-store' })
-  .then(r => r.ok ? r.json() : null)
-  .then(v => {
-    if (!v || !v.versao) return;
-    const el = document.getElementById('cc-build');
-    if (el) el.textContent = 'build ' + v.versao + (v.deploy ? ' · deploy ' + String(v.deploy).slice(0, 16).replace('T', ' ') : '');
-  })
-  .catch(() => {});
-</script>
+<script src="js/versao-build.js"></script>
 <script src="https://accounts.google.com/gsi/client" async defer></script>
 </body>
 </html>
