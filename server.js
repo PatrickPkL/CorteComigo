@@ -91,6 +91,7 @@ function _aoFinalizarRequisicao() {
 
 const PORTA = Number(process.env.PORT || 3000);
 const RAIZ = path.join(__dirname, 'frontend');
+const _LOGIN_HTML = path.normalize(path.join(RAIZ, 'admin', 'login.html'));
 
 /* Rótulo do build no ar (ver /api/versao e o rodapé da tela de login). */
 const VERSAO_BUILD = (() => {
@@ -1658,6 +1659,14 @@ function servirEstatico(req, res, pathname) {
       res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
       return res.end('404 — não encontrado: ' + caminho);
     }
+  }
+
+  /* [SEGURANÇA/COMPAT] O Google Identity Services (GSI) recusa o iframe do
+     botão (HTTP 400) quando a página do login não envia Referer. Mantemos
+     'no-referrer' no restante do site e, somente nesta página, enviamos a
+     origem (sem caminho/query) via strict-origin-when-cross-origin. */
+  if (arquivo === _LOGIN_HTML) {
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   }
 
   const ext = path.extname(arquivo).toLowerCase();
